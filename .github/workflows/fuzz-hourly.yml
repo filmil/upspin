@@ -41,22 +41,40 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
+          # gh api with retries: a transient GitHub error (a 502 on
+          # 2026-12-04) must not turn the hourly check red.
+          api() {
+            local i out
+            for i in 1 2 3 4 5; do
+              if out="$(gh api "$@")"; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              echo "gh api $1 failed (try $i of 5); retrying" >&2
+              sleep $((i * 15))
+            done
+            return 1
+          }
           # Always main, also for a manual run started from another branch.
-          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+          head="$(api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
           echo "sha=$head" >> "$GITHUB_OUTPUT"
           if [ "$EVENT" = workflow_dispatch ]; then
             echo "Manual run: fuzzing main at $head."
             echo "changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The newest finished run whose fuzz job ran: its commit and result.
+          # The newest finished run on this same commit whose fuzz job ran,
+          # and its result. Asking by head_sha finds it however many hourly
+          # runs ago it was: walking the last 30 runs missed it once main
+          # had been quiet for more than 30 hours, and fuzzed again.
           last="" result=""
-          for id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/fuzz-hourly.yml/runs?status=completed&per_page=30" \
-                --jq ".workflow_runs[] | select(.id != ${RUN_ID}) | .id"); do
-            result="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$id/jobs" \
+          ids="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/fuzz-hourly.yml/runs?head_sha=${head}&status=completed&per_page=100" \
+                --jq ".workflow_runs[] | select(.id != ${RUN_ID}) | .id")"
+          for id in $ids; do
+            result="$(api "repos/${GITHUB_REPOSITORY}/actions/runs/$id/jobs" \
               --jq '[.jobs[] | select(.name == "fuzz") | select(.conclusion == "success" or .conclusion == "failure") | .conclusion][0] // ""')"
             if [ -n "$result" ]; then
-              last="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$id" --jq .head_sha)"
+              last="$head"
               break
             fi
           done
