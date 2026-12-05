@@ -1,5 +1,5 @@
 # Short fuzzing (60 s per target), moved out of the pull request checks: at
-# most once an hour, and only when main has commits the fuzz has not run on.
+# most once an hour, and only when main's commit has not been fuzzed yet.
 # A manual run always fuzzes main. The long weekly run, which also grows the
 # corpus, is fuzz.yml. fuzz.sh's own test stays in the pull request checks
 # (bazel.yml, fuzz_script), and bazel test runs every target's seed corpus.
@@ -19,74 +19,82 @@ permissions:
   contents: read
 
 jobs:
-  # Was anything merged since the last fuzz? Compares main with the commit
-  # that the fuzz job last ran on, in a run that finished: runs where it was
-  # skipped, cancelled or never started do not count. If that fuzz failed
-  # and main has not moved, this job fails too, so that the workflow stays
-  # red until a new commit is fuzzed, rather than turning green while the
-  # failure stands.
+  # Was main fuzzed already? The fuzz job leaves a marker in the Actions
+  # cache when it finishes: fuzz-ok-<commit> or fuzz-failed-<commit>. This
+  # job looks the markers up for main's commit, without downloading them,
+  # and fuzzes only a commit that has neither. A failure marker without an
+  # ok one makes this job fail too, so that the workflow stays red until a
+  # new commit is fuzzed, rather than turning green while the failure
+  # stands.
+  #
+  # Unlike a walk over earlier runs, this costs two cache lookups however
+  # long main has been quiet. GitHub drops cache entries unused for 7 days
+  # (and the least used first when the repository's cache is full), so a
+  # main quiet for longer is fuzzed again once: a redundant fuzz, never a
+  # missed one.
   check:
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
     outputs:
-      changed: ${{ steps.changes.outputs.changed }}
-      sha: ${{ steps.changes.outputs.sha }}
+      changed: ${{ steps.decide.outputs.changed }}
+      sha: ${{ steps.head.outputs.sha }}
     steps:
-      - name: Look for commits the fuzz has not seen
-        id: changes
+      - name: Find main's commit
+        id: head
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          # gh api with retries: a transient GitHub error (a 502 on
-          # 2026-12-04) must not turn the hourly check red.
-          api() {
-            local i out
-            for i in 1 2 3 4 5; do
-              if out="$(gh api "$@")"; then
-                printf '%s\n' "$out"
-                return 0
-              fi
-              echo "gh api $1 failed (try $i of 5); retrying" >&2
-              sleep $((i * 15))
-            done
-            return 1
-          }
-          # Always main, also for a manual run started from another branch.
-          head="$(api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
-          echo "sha=$head" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT" = workflow_dispatch ]; then
-            echo "Manual run: fuzzing main at $head."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # The newest finished run on this same commit whose fuzz job ran,
-          # and its result. Asking by head_sha finds it however many hourly
-          # runs ago it was: walking the last 30 runs missed it once main
-          # had been quiet for more than 30 hours, and fuzzed again.
-          last="" result=""
-          ids="$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/fuzz-hourly.yml/runs?head_sha=${head}&status=completed&per_page=100" \
-                --jq ".workflow_runs[] | select(.id != ${RUN_ID}) | .id")"
-          for id in $ids; do
-            result="$(api "repos/${GITHUB_REPOSITORY}/actions/runs/$id/jobs" \
-              --jq '[.jobs[] | select(.name == "fuzz") | select(.conclusion == "success" or .conclusion == "failure") | .conclusion][0] // ""')"
-            if [ -n "$result" ]; then
-              last="$head"
-              break
+          # Retried on a server or network error only (a 502 failed this
+          # job on 2026-12-04); any other error stops at once.
+          for i in 1 2 3 4 5; do
+            if head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha 2> err.txt)"; then
+              echo "sha=$head" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
+            cat err.txt >&2
+            grep -q -E 'HTTP 5[0-9][0-9]|timeout|connection|EOF' err.txt || exit 1
+            [ "$i" -lt 5 ] || exit 1
+            echo "Transient error (try $i of 5); retrying." >&2
+            sleep $((i * 15))
           done
-          if [ "$last" != "$head" ]; then
-            echo "main is $head; the fuzz last ran on ${last:-nothing yet}. Fuzzing."
+
+      - name: Look for a success marker
+        id: ok
+        uses: actions/cache/restore@v4
+        with:
+          path: .fuzz-marker
+          key: fuzz-ok-${{ steps.head.outputs.sha }}
+          lookup-only: true
+
+      - name: Look for a failure marker
+        id: failed
+        uses: actions/cache/restore@v4
+        with:
+          path: .fuzz-marker
+          key: fuzz-failed-${{ steps.head.outputs.sha }}
+          lookup-only: true
+
+      - name: Decide
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD: ${{ steps.head.outputs.sha }}
+          OK: ${{ steps.ok.outputs.cache-hit }}
+          FAILED: ${{ steps.failed.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            echo "Manual run: fuzzing main at $HEAD."
             echo "changed=true" >> "$GITHUB_OUTPUT"
-          elif [ "$result" = failure ]; then
-            echo "::error::The fuzz failed on $head, and main has not moved since."
+          elif [ "$OK" = true ]; then
+            echo "main is still $HEAD, fuzzed with success; nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$FAILED" = true ]; then
+            echo "::error::The fuzz failed on $HEAD, and main has not moved since."
             exit 1
           else
-            echo "main is still $head, fuzzed with success; nothing to do."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "main is $HEAD, not fuzzed yet. Fuzzing."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
   # Fuzz every parser for 60 seconds. Bazel does not drive the fuzz
@@ -136,3 +144,24 @@ jobs:
           name: fuzz-failures
           path: |
             **/testdata/fuzz/**
+
+      # The marker the check job looks for. A cache key cannot be
+      # overwritten, so a commit fuzzed twice keeps its first marker of
+      # each kind; a success marker counts over a failure one.
+      - name: Make the marker
+        if: success() || failure()
+        run: mkdir -p .fuzz-marker && echo "${{ needs.check.outputs.sha }}" > .fuzz-marker/sha
+
+      - name: Mark the commit fuzzed with success
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: .fuzz-marker
+          key: fuzz-ok-${{ needs.check.outputs.sha }}
+
+      - name: Mark the commit's fuzz failed
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: .fuzz-marker
+          key: fuzz-failed-${{ needs.check.outputs.sha }}
