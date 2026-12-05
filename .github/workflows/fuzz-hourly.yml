@@ -20,18 +20,20 @@ permissions:
 
 jobs:
   # Was main fuzzed already? The fuzz job leaves a marker in the Actions
-  # cache when it finishes: fuzz-ok-<commit> or fuzz-failed-<commit>. This
-  # job looks the markers up for main's commit, without downloading them,
-  # and fuzzes only a commit that has neither. A failure marker without an
-  # ok one makes this job fail too, so that the workflow stays red until a
-  # new commit is fuzzed, rather than turning green while the failure
-  # stands.
+  # cache when its fuzz step finishes: fuzz-ok-<commit> or
+  # fuzz-failed-<commit>. This job looks the markers up for main's commit,
+  # without downloading them, and fuzzes only a commit that has neither. A
+  # failure marker makes this job fail too, even beside an ok one, so that
+  # the workflow stays red until a new commit is fuzzed, rather than
+  # turning green while the failure stands.
   #
   # Unlike a walk over earlier runs, this costs two cache lookups however
-  # long main has been quiet. GitHub drops cache entries unused for 7 days
-  # (and the least used first when the repository's cache is full), so a
-  # main quiet for longer is fuzzed again once: a redundant fuzz, never a
-  # missed one.
+  # long main has been quiet. Should GitHub evict a marker (cache entries
+  # age out, and the least used go first when the repository's cache is
+  # full), the commit is fuzzed again once: a redundant fuzz, never a
+  # missed one. Markers are saved only by runs on main: a cache entry is
+  # visible only to runs on the ref that saved it, so a manual run started
+  # from another branch fuzzes main but leaves no marker for main's runs.
   check:
     runs-on: ubuntu-latest
     outputs:
@@ -44,15 +46,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Retried on a server or network error only (a 502 failed this
-          # job on 2026-12-04); any other error stops at once.
+          # Retried on a server, rate-limit or network error only (a 502
+          # failed this job on 2026-12-04); any other error stops at once.
+          transient='HTTP (5[0-9][0-9]|429)|timeout|deadline exceeded|connection|EOF|broken pipe|INTERNAL_ERROR|name resolution|no such host'
           for i in 1 2 3 4 5; do
             if head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha 2> err.txt)"; then
+              if ! [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::main's commit came back as '$head', not a SHA."
+                exit 1
+              fi
               echo "sha=$head" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             cat err.txt >&2
-            grep -q -E 'HTTP 5[0-9][0-9]|timeout|connection|EOF' err.txt || exit 1
+            grep -q -i -E "$transient" err.txt || exit 1
             [ "$i" -lt 5 ] || exit 1
             echo "Transient error (try $i of 5); retrying." >&2
             sleep $((i * 15))
@@ -86,12 +93,14 @@ jobs:
           if [ "$EVENT" = workflow_dispatch ]; then
             echo "Manual run: fuzzing main at $HEAD."
             echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$FAILED" = true ]; then
+            # Fuzzing is random: a failure found in any run on this commit
+            # stands, even if another run on it passed.
+            echo "::error::A fuzz failed on $HEAD, and main has not moved since."
+            exit 1
           elif [ "$OK" = true ]; then
             echo "main is still $HEAD, fuzzed with success; nothing to do."
             echo "changed=false" >> "$GITHUB_OUTPUT"
-          elif [ "$FAILED" = true ]; then
-            echo "::error::The fuzz failed on $HEAD, and main has not moved since."
-            exit 1
           else
             echo "main is $HEAD, not fuzzed yet. Fuzzing."
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -135,6 +144,7 @@ jobs:
         run: .github/scripts/fuzz_test.sh
 
       - name: Fuzz for 60 seconds per target
+        id: fuzz
         run: .github/scripts/fuzz.sh 60s
 
       - name: Upload failing inputs
@@ -145,22 +155,26 @@ jobs:
           path: |
             **/testdata/fuzz/**
 
-      # The marker the check job looks for. A cache key cannot be
-      # overwritten, so a commit fuzzed twice keeps its first marker of
-      # each kind; a success marker counts over a failure one.
+      # The marker the check job looks for, from the fuzz step's own
+      # outcome: a failure before it (checkout, build, fuzz.sh's test)
+      # leaves no marker, so the next hourly run tries again. Only runs on
+      # main save one (see the check job). A cache key cannot be
+      # overwritten, so a commit keeps its first marker of each kind.
       - name: Make the marker
-        if: success() || failure()
-        run: mkdir -p .fuzz-marker && echo "${{ needs.check.outputs.sha }}" > .fuzz-marker/sha
+        if: ${{ github.ref == 'refs/heads/main' && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure') && !cancelled() }}
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: mkdir -p .fuzz-marker && printf '%s\n' "$SHA" > .fuzz-marker/sha
 
       - name: Mark the commit fuzzed with success
-        if: success()
+        if: ${{ github.ref == 'refs/heads/main' && steps.fuzz.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .fuzz-marker
           key: fuzz-ok-${{ needs.check.outputs.sha }}
 
       - name: Mark the commit's fuzz failed
-        if: failure()
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.fuzz.outcome == 'failure' }}
         uses: actions/cache/save@v4
         with:
           path: .fuzz-marker
