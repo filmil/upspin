@@ -225,6 +225,12 @@ func TestRepackMixedPacking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Load the root first: put increments the sequence before it loads
+	// the root, and this test reuses one log, whose saved root would
+	// then keep its old sequence and not be written again.
+	if _, _, err := tr.List(mkpath(t, userName+"/")); err != nil {
+		t.Fatal(err)
+	}
 	p, de := newDirEntry("/orig/sub2/new", isDir, eepqCfg)
 	if _, err := tr.Put(p, de); err != nil {
 		t.Fatal(err)
