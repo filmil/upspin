@@ -1547,10 +1547,8 @@ func TestUnpackAfterRotation(t *testing.T) {
 // signed with the old key. It also checks that a changed entry is refused,
 // and that removing the old key from the archive ends the trust in it.
 func TestOwnerAfterRotation(t *testing.T) {
-	const (
-		joe  upspin.UserName = "joe@upspin.io"
-		text                 = "the owner's own entry"
-	)
+	const joe upspin.UserName = "joe@upspin.io"
+	const text = "the owner's own entry"
 	for _, tc := range []struct {
 		name    string
 		prepare func(t *testing.T, joeCfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
