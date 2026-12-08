@@ -35,9 +35,9 @@ type RepackResult struct {
 // to change the packing of directory blocks, before the server serves
 // directories again.
 //
-// The trees are read with the previous key from the factotum's archive
-// (cfg.Factotum().Pop()), verifying every block once; with no previous
-// key, with the current key. This is the one place where the server
+// A tree is read with the previous key from the factotum's archive
+// (cfg.Factotum().Pop()), verifying every block once; or, if it is signed
+// with the current key already, with that. This is the one place where the server
 // trusts its old key. Requests to the store authenticate with the current
 // key, so the key server must have it already.
 //
@@ -139,10 +139,13 @@ func repackTree(readCfg, cfg upspin.Config, name upspin.UserName, logDir string,
 	} else if err != nil {
 		return 0, false, err
 	}
-	if root.Packing == cfg.Packing() {
-		if _, err := clientutil.ReadAll(cfg, root); err == nil {
+	// A tree already signed with the current key is read with it: it
+	// needs only a new packing, or nothing.
+	if _, err := clientutil.ReadAll(cfg, root); err == nil {
+		if root.Packing == cfg.Packing() {
 			return 0, true, nil
 		}
+		readCfg = cfg
 	}
 	t, err := tree.New(readCfg, user)
 	if err != nil {
