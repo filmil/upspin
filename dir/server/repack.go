@@ -14,7 +14,9 @@ import (
 	"upspin.io/dir/server/serverlog"
 	"upspin.io/dir/server/tree"
 	"upspin.io/errors"
+	"upspin.io/factotum"
 	"upspin.io/log"
+	"upspin.io/pack"
 	"upspin.io/upspin"
 )
 
@@ -22,8 +24,7 @@ import (
 type RepackResult struct {
 	// Rewritten holds the number of directories rewritten, per tree.
 	Rewritten map[upspin.UserName]int
-	// Skipped lists the trees with no root, or already signed with the
-	// current key and packed with cfg's packing.
+	// Skipped lists the trees with no root.
 	Skipped []upspin.UserName
 	// Failed holds the error, per tree that could not be repacked.
 	Failed map[upspin.UserName]error
@@ -42,12 +43,15 @@ type RepackResult struct {
 // key, so the key server must have it already.
 //
 // options are those of New: logDir=, backend= and the backend's options.
-// A tree that is done already is skipped, so an interrupted run can be
+// Every tree with a root is rewritten, so an interrupted run can simply be
 // repeated. Every tree is tried; the error reports how many failed.
 func RepackTrees(cfg upspin.Config, options ...string) (*RepackResult, error) {
 	const op errors.Op = "dir/server.RepackTrees"
 	if cfg == nil || cfg.Factotum() == nil {
 		return nil, errors.E(op, errors.Invalid, "nil config or factotum")
+	}
+	if pack.Lookup(cfg.Packing()) == nil || !pack.Enabled(cfg.Packing()) {
+		return nil, errors.E(op, errors.Invalid, errors.Errorf("packing %s is not registered or not enabled", cfg.Packing()))
 	}
 	var (
 		logDir      string
@@ -122,9 +126,20 @@ func (f readFactotum) Sign(hash []byte) (upspin.Signature, error) {
 	return f.signer.Sign(hash)
 }
 
+// Decapsulate implements factotum.Decapsulator, which eepq unpacking needs
+// and the embedded interface would hide.
+func (f readFactotum) Decapsulate(keyHash, ciphertext []byte) ([]byte, error) {
+	dec, ok := f.Factotum.(factotum.Decapsulator)
+	if !ok {
+		return nil, errors.E(errors.Invalid, "factotum does not support ML-KEM decapsulation")
+	}
+	return dec.Decapsulate(keyHash, ciphertext)
+}
+
+var _ factotum.Decapsulator = readFactotum{}
+
 // repackTree repacks the tree of one user. It reports skipped for a tree
-// with no root, or whose root cfg already reads and is packed with cfg's
-// packing.
+// with no root.
 func repackTree(readCfg, cfg upspin.Config, name upspin.UserName, logDir string, store storage.Storage) (dirs int, skipped bool, err error) {
 	// The root's backup in storage is named after the server's current
 	// key, so open the log with it: backups go under the new name.
@@ -139,12 +154,11 @@ func repackTree(readCfg, cfg upspin.Config, name upspin.UserName, logDir string,
 	} else if err != nil {
 		return 0, false, err
 	}
-	// A tree already signed with the current key is read with it: it
-	// needs only a new packing, or nothing.
+	// A tree already signed with the current key is read with it. It is
+	// rewritten anyway: its root's packing says nothing about the blocks
+	// below, which a server running with another -dir_packing may have
+	// left mixed, so a run rewrites every tree, and repeating it is safe.
 	if _, err := clientutil.ReadAll(cfg, root); err == nil {
-		if root.Packing == cfg.Packing() {
-			return 0, true, nil
-		}
 		readCfg = cfg
 	}
 	t, err := tree.New(readCfg, user)

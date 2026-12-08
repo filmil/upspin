@@ -21,6 +21,7 @@ go_library(
         "//dir/server/serverlog",
         "//dir/server/tree",
         "//errors",
+        "//factotum",
         "//log",
         "//metric",
         "//pack",
