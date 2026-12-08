@@ -2,9 +2,11 @@ name: Tag and Release
 
 # A release follows every push to main, and every release is published to
 # the custom registry filmil/bazel-registry (publish-my-registry below).
-# Publishing to the Bazel Central Registry is on demand only: run the
-# "Publish on Bazel Central Registry" workflow (publish-bcr.yml) by hand
-# with the tag. The check job skips a run
+# Publishing to the Bazel Central Registry is on demand only: once this
+# workflow has finished for a release, run "Publish on Bazel Central
+# Registry" (publish-bcr.yml) by hand, at the release's tag:
+#   gh workflow run publish-bcr.yml -R filmil/upspin --ref vX.Y.Z -f tag_name=vX.Y.Z
+# That run also adds the release's attestation assets. The check job skips a run
 # with no commit since the last tag, unless a manual run sets force. The tag
 # job runs the tests before it tags.
 on:
