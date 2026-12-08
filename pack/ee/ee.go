@@ -760,7 +760,7 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 	// key, which an entry shared again after the rotation has; for
 	// another key in f's archive, which an entry countersigned after an
 	// earlier rotation, but never shared again, still has; or for all
-	// users. All give the same data key, and the old signature below is
+	// users, if that is the entry's only wrap. All give the same data key, and the old signature below is
 	// checked over it. The error kinds are as before: NotExist with no
 	// usable wrap, CannotDecrypt for a factotum without the old key.
 	oldHash := factotum.KeyHash(oldKey)
@@ -771,7 +771,9 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		if !ok {
 			w, ok = findArchivedWrap(f, pd.wrap)
 		}
-		if !ok {
+		if !ok && len(pd.wrap) == 1 {
+			// Only when it is the entry's one wrap: beside a wrap this
+			// factotum cannot place, it could hide tampering.
 			w, ok = findWrap(pd.wrap, factotum.AllUsersKeyHash)
 		}
 	}
