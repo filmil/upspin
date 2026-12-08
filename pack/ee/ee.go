@@ -362,15 +362,11 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 	}
 
 	// Pull the decryption key out of the wrapped keys.
-	// For quick lookup, hash my public key and locate my wrapped key in the metadata.
 	me := cfg.UserName()
 	f := cfg.Factotum()
-	rhash := factotum.KeyHash(f.PublicKey())
-	for _, w := range pd.wrap {
+	if i := chooseWrap(f, pd.wrap); i >= 0 {
+		w := pd.wrap[i]
 		all := bytes.Equal(factotum.AllUsersKeyHash, w.keyHash)
-		if !all && !bytes.Equal(rhash, w.keyHash) {
-			continue
-		}
 		var dkey []byte
 		if all {
 			dkey = w.dkey
@@ -386,11 +382,11 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		}
 		// Verify that this was signed with the writer's old or new public key.
 		vhash := f.DirEntryHash(d.SignedName, d.Link, d.Attr, d.Packing, d.Time, dkey, pd.blockSum)
+		// Check sig2 in case writerPubKey is rotating.
 		if !ecdsa.Verify(writerPubKey, vhash, pd.sig.R, pd.sig.S) &&
-			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) {
-			// Check sig2 in case writerPubKey is rotating.
+			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) &&
+			!signedByMyPreviousKey(f, me, writer, vhash, pd) {
 			return nil, errors.E(op, d.Name, writer, errVerify)
-			// TODO(ehg) If reader is owner, consider trying even older factotum keys.
 		}
 		blockCipher, err := aes.NewCipher(dkey)
 		if err != nil {
@@ -405,6 +401,49 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		}, nil
 	}
 	return nil, errors.E(op, errors.CannotDecrypt, d.Name, me)
+}
+
+// chooseWrap returns the index of the wrapped key that f can open, or -1.
+// A key wrapped for all users or for f's current key comes first, as
+// before. Failing that, a key wrapped for one of f's archived keys
+// (secret2.upspinkey) is used, so that data written before a key rotation
+// stays readable until it is shared again with the new key (issue 140).
+func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
+	rhash := factotum.KeyHash(f.PublicKey())
+	for i, w := range wraps {
+		if bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) || bytes.Equal(rhash, w.keyHash) {
+			return i
+		}
+	}
+	for i, w := range wraps {
+		if _, err := f.PublicKeyFromHash(w.keyHash); err == nil {
+			return i
+		}
+	}
+	return -1
+}
+
+// signedByMyPreviousKey reports whether the entry was signed with the
+// reader's own previous key, when the reader is also the writer. After a
+// rotation the key server has only the new key, and entries the reader
+// wrote before it, such as a server's own directory blocks, carry the old
+// signature until they are rewritten or countersigned. The previous key
+// comes from the reader's own key archive, never from the key server, so
+// accepting it trusts no more than the reader already holds.
+func signedByMyPreviousKey(f upspin.Factotum, me, writer upspin.UserName, vhash []byte, pd packdata) bool {
+	if me != writer {
+		return false
+	}
+	prev := f.Pop().PublicKey()
+	if prev == f.PublicKey() {
+		return false
+	}
+	prevKey, err := factotum.ParsePublicKey(prev)
+	if err != nil {
+		return false
+	}
+	return ecdsa.Verify(prevKey, vhash, pd.sig.R, pd.sig.S) ||
+		ecdsa.Verify(prevKey, vhash, pd.sig2.R, pd.sig2.S)
 }
 
 type blockUnpacker struct {
