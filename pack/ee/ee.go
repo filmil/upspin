@@ -362,15 +362,11 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 	}
 
 	// Pull the decryption key out of the wrapped keys.
-	// For quick lookup, hash my public key and locate my wrapped key in the metadata.
 	me := cfg.UserName()
 	f := cfg.Factotum()
-	rhash := factotum.KeyHash(f.PublicKey())
-	for _, w := range pd.wrap {
+	if i := chooseWrap(f, pd.wrap); i >= 0 {
+		w := pd.wrap[i]
 		all := bytes.Equal(factotum.AllUsersKeyHash, w.keyHash)
-		if !all && !bytes.Equal(rhash, w.keyHash) {
-			continue
-		}
 		var dkey []byte
 		if all {
 			dkey = w.dkey
@@ -384,13 +380,18 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		if len(dkey) != aesKeyLen {
 			return nil, errors.E(op, d.Name, errKeyLength)
 		}
-		// Verify that this was signed with the writer's old or new public key.
+		// Verify sig or sig2 with the writer's public key as the key
+		// server (or, for the reader's own entries, the factotum) has it
+		// now. Countersign signs with the new key into sig and keeps the
+		// old signature in sig2, so a reader that still sees the old key
+		// during a rotation verifies sig2.
+		// An archived key is never trusted for signatures, not even for
+		// the reader's own entries: after a rotation, entries signed with
+		// an earlier key verify only once countersigned.
 		vhash := f.DirEntryHash(d.SignedName, d.Link, d.Attr, d.Packing, d.Time, dkey, pd.blockSum)
 		if !ecdsa.Verify(writerPubKey, vhash, pd.sig.R, pd.sig.S) &&
 			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) {
-			// Check sig2 in case writerPubKey is rotating.
 			return nil, errors.E(op, d.Name, writer, errVerify)
-			// TODO(ehg) If reader is owner, consider trying even older factotum keys.
 		}
 		blockCipher, err := aes.NewCipher(dkey)
 		if err != nil {
@@ -405,6 +406,55 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		}, nil
 	}
 	return nil, errors.E(op, errors.CannotDecrypt, d.Name, me)
+}
+
+// findWrap returns the wrapped key for the key with hash keyHash.
+func findWrap(wraps []wrappedKey, keyHash []byte) (wrappedKey, bool) {
+	for _, w := range wraps {
+		if bytes.Equal(keyHash, w.keyHash) {
+			return w, true
+		}
+	}
+	return wrappedKey{}, false
+}
+
+// findArchivedWrap returns a wrapped key for a key f holds, its current
+// one or one in its archive; never the one for all users. Countersign
+// calls it after looking for the current key, so it finds an archived one.
+func findArchivedWrap(f upspin.Factotum, wraps []wrappedKey) (wrappedKey, bool) {
+	for _, w := range wraps {
+		if bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
+			continue
+		}
+		if _, err := f.PublicKeyFromHash(w.keyHash); err == nil {
+			return w, true
+		}
+	}
+	return wrappedKey{}, false
+}
+
+// chooseWrap returns the index of the wrapped key that f can open, or -1.
+// A key wrapped for all users or for f's current key comes first, as
+// before. Failing that, a key wrapped for one of f's archived keys
+// (secret2.upspinkey) is used, so that what was wrapped before a key
+// rotation can still be decrypted without being shared again (issue 140).
+// This affects only decryption: who can unwrap a key the reader already
+// holds. The signature check is unchanged, so the reader's own entries
+// still need a countersign after the rotation, and another writer's
+// entries verify as before.
+func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
+	rhash := factotum.KeyHash(f.PublicKey())
+	for i, w := range wraps {
+		if bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) || bytes.Equal(rhash, w.keyHash) {
+			return i
+		}
+	}
+	for i, w := range wraps {
+		if _, err := f.PublicKeyFromHash(w.keyHash); err == nil {
+			return i
+		}
+	}
+	return -1
 }
 
 type blockUnpacker struct {
@@ -703,22 +753,45 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		return errors.E(op, d.Name, errors.Invalid, err)
 	}
 
-	// Get wrapped key.
-	rhash := factotum.KeyHash(oldKey)
-	wrapFound := false
-	var w wrappedKey
-	for _, w = range pd.wrap {
-		if bytes.Equal(rhash, w.keyHash) {
-			wrapFound = true
-			break
+	// Get the wrapped key for the old key; a tampered one is never
+	// bypassed. Only the holder of the old key may countersign for it (f
+	// has it in its archive after a rotation), and only for a holder, if
+	// there is none, take another wrap f can open: for f's current (new)
+	// key, which an entry shared again after the rotation has; for
+	// another key in f's archive, which an entry countersigned after an
+	// earlier rotation, but never shared again, still has; or for all
+	// users, if that is the entry's only wrap. All give the same data key, and the old signature below is
+	// checked over it. The error kinds are as before: NotExist with no
+	// usable wrap, CannotDecrypt for a factotum without the old key.
+	oldHash := factotum.KeyHash(oldKey)
+	_, notHolder := f.PublicKeyFromHash(oldHash)
+	w, ok := findWrap(pd.wrap, oldHash)
+	if !ok && notHolder == nil {
+		w, ok = findWrap(pd.wrap, factotum.KeyHash(f.PublicKey()))
+		if !ok {
+			w, ok = findArchivedWrap(f, pd.wrap)
+		}
+		if !ok && len(pd.wrap) == 1 {
+			// Only when it is the entry's one wrap: beside a wrap this
+			// factotum cannot place, it could hide tampering.
+			w, ok = findWrap(pd.wrap, factotum.AllUsersKeyHash)
 		}
 	}
-	if !wrapFound {
+	if !ok {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)
 	}
-	dkey, err := aesUnwrap(ee.packing, f, w)
-	if err != nil {
-		return errors.E(op, errors.CannotDecrypt, d.Name, err)
+	if notHolder != nil {
+		return errors.E(op, errors.CannotDecrypt, d.Name, "factotum does not hold the old key")
+	}
+	dkey := w.dkey
+	if !bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
+		dkey, err = aesUnwrap(ee.packing, f, w)
+		if err != nil {
+			return errors.E(op, errors.CannotDecrypt, d.Name, err)
+		}
+	}
+	if len(dkey) != aesKeyLen {
+		return errors.E(op, d.Name, errKeyLength)
 	}
 
 	// Verify existing signature with oldKey.
