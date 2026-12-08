@@ -418,13 +418,29 @@ func findWrap(wraps []wrappedKey, keyHash []byte) (wrappedKey, bool) {
 	return wrappedKey{}, false
 }
 
+// findArchivedWrap returns a wrapped key for a key in f's archive; never
+// the one for all users.
+func findArchivedWrap(f upspin.Factotum, wraps []wrappedKey) (wrappedKey, bool) {
+	for _, w := range wraps {
+		if bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
+			continue
+		}
+		if _, err := f.PublicKeyFromHash(w.keyHash); err == nil {
+			return w, true
+		}
+	}
+	return wrappedKey{}, false
+}
+
 // chooseWrap returns the index of the wrapped key that f can open, or -1.
 // A key wrapped for all users or for f's current key comes first, as
 // before. Failing that, a key wrapped for one of f's archived keys
-// (secret2.upspinkey) is used, so that data written before a key rotation
-// stays readable until it is shared again with the new key (issue 140).
+// (secret2.upspinkey) is used, so that what was wrapped before a key
+// rotation can still be decrypted without being shared again (issue 140).
 // This affects only decryption: who can unwrap a key the reader already
-// holds. The signature check is unchanged.
+// holds. The signature check is unchanged, so the reader's own entries
+// still need a countersign after the rotation, and another writer's
+// entries verify as before.
 func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
 	rhash := factotum.KeyHash(f.PublicKey())
 	for i, w := range wraps {
@@ -736,13 +752,18 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		return errors.E(op, d.Name, errors.Invalid, err)
 	}
 
-	// Get the wrapped key for the old key. If the entry was shared again
-	// after the rotation, it has none, so take the one for f's current
-	// (new) key. Either gives the same data key, and the old signature
-	// below is checked over it.
+	// Get the wrapped key for the old key; a tampered one is never
+	// bypassed. If there is none, take the one for f's current (new) key,
+	// which an entry shared again after the rotation has; or else one for
+	// another key in f's archive, which an entry countersigned after an
+	// earlier rotation, but never shared again, still has. All give the
+	// same data key, and the old signature below is checked over it.
 	w, ok := findWrap(pd.wrap, factotum.KeyHash(oldKey))
 	if !ok {
 		w, ok = findWrap(pd.wrap, factotum.KeyHash(f.PublicKey()))
+	}
+	if !ok {
+		w, ok = findArchivedWrap(f, pd.wrap)
 	}
 	if !ok {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)

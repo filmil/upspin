@@ -1726,3 +1726,79 @@ func TestRotatedWriterNotTrustedByOthers(t *testing.T) {
 		})
 	}
 }
+
+// TestCountersignChain follows one entry through two rotations, joe ->
+// pqjoe -> pqjoe2, countersigned after each but never shared again: its
+// only wrapped key stays the one for joe's first key, which the second
+// countersign finds in the archive.
+func TestCountersignChain(t *testing.T) {
+	const (
+		joe  upspin.UserName = "joe@upspin.io"
+		text                 = "written under the first key"
+	)
+	name := upspin.PathName(joe + "/chain")
+	cfg, packer := setup(joe)
+	key0 := cfg.Factotum().PublicKey()
+	d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
+	cipher := packBlob(t, cfg, packer, d, []byte(text))
+
+	// First rotation: joe's classic key to pqjoe's, joe's key archived.
+	f1 := newFactotum(t, "pqjoe", "joe2")
+	publishKey(t, joe, f1.PublicKey())
+	if err := packer.Countersign(key0, f1, d); err != nil {
+		t.Fatalf("first Countersign: %v", err)
+	}
+	cfg1 := config.SetFactotum(cfg, f1)
+	if got := string(unpackBlob(t, cfg1, packer, d, cipher)); got != text {
+		t.Fatalf("after the first rotation: got %q", got)
+	}
+
+	// Second rotation: pqjoe to pqjoe2, both earlier keys archived.
+	f2 := newFactotum(t, "pqjoe2", "pqjoe2", "joe2")
+	publishKey(t, joe, f2.PublicKey())
+	cfg2 := config.SetFactotum(cfg, f2)
+	_, err := packer.Unpack(cfg2, d)
+	wantVerifyError(t, err, "before the second countersign")
+	if err := packer.Countersign(f1.PublicKey(), f2, d); err != nil {
+		t.Fatalf("second Countersign: %v", err)
+	}
+	if got := string(unpackBlob(t, cfg2, packer, d, cipher)); got != text {
+		t.Errorf("after the second rotation: got %q", got)
+	}
+}
+
+// TestCountersignTamperedOldWrap checks that Countersign does not fall back
+// to the wrapped key for the new key when the one for the old key is there
+// but tampered with.
+func TestCountersignTamperedOldWrap(t *testing.T) {
+	const joe upspin.UserName = "joe@upspin.io"
+	name := upspin.PathName(joe + "/tampered")
+	cfg, packer := setup(joe)
+	oldKey := cfg.Factotum().PublicKey()
+	d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
+	packBlob(t, cfg, packer, d, []byte("text"))
+	rotated := newFactotum(t, "joe2", "joe2")
+	// Wrapped for the old key (wrap 0) and the new one (wrap 1).
+	shareBlob(t, cfg, packer, []upspin.PublicKey{oldKey, rotated.PublicKey()}, &d.Packdata)
+	if err := ee.Tamper(&d.Packdata, upspin.EEPack, "dkey", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := packer.Countersign(oldKey, rotated, d); err == nil {
+		t.Error("Countersign took the new key's wrap past a tampered one for the old key")
+	}
+}
+
+// TestUnpackWithoutArchive checks that an entry wrapped only for an earlier
+// key does not decrypt once that key is gone from the archive.
+func TestUnpackWithoutArchive(t *testing.T) {
+	const joe upspin.UserName = "joe@upspin.io"
+	name := upspin.PathName(joe + "/no_archive")
+	cfg, packer := setup(joe)
+	d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
+	packBlob(t, cfg, packer, d, []byte("text"))
+	noArchive := newFactotum(t, "joe2")
+	publishKey(t, joe, noArchive.PublicKey())
+	if _, err := packer.Unpack(config.SetFactotum(cfg, noArchive), d); !errors.Is(errors.CannotDecrypt, err) {
+		t.Errorf("Unpack without the old key: got %v, want CannotDecrypt", err)
+	}
+}
