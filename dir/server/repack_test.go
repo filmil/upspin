@@ -161,6 +161,10 @@ func TestRepackTrees(t *testing.T) {
 				t.Errorf("%s: %s/a/b: %v", run, u, err)
 			}
 		}
+		// The directory that was only in the log before the first run.
+		if _, err := dial(srv, users[0]).Lookup(upspin.PathName(users[0]) + "/c"); err != nil {
+			t.Errorf("%s: %s/c: %v", run, users[0], err)
+		}
 	}
 
 	res, err := RepackTrees(newCfg, logOpt)

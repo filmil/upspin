@@ -196,6 +196,83 @@ func TestRepack(t *testing.T) {
 	}
 }
 
+// TestRepackMixedPacking checks that Repack rewrites a tree whose blocks
+// are packed both ways, as a server running with a new -dir_packing leaves
+// it: the root and the paths it changed in eepq, the rest in ee. After the
+// repack, every directory is eepq.
+func TestRepackMixedPacking(t *testing.T) {
+	pack.SetEnabled(upspin.EEPQPack, true)
+	t.Cleanup(func() { pack.SetEnabled(upspin.EEPQPack, false) })
+
+	baseCfg, user := newConfigForTesting(t, userName)
+	pq := rotatedServerFactotum(t)
+	publishKeys(t, baseCfg, pq.PublicKey())
+	eeCfg := config.SetFactotum(baseCfg, pq)
+	eepqCfg := config.SetPacking(eeCfg, upspin.EEPQPack)
+
+	tr, err := New(eeCfg, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildTree(t, tr, eeCfg)
+	want, err := walk(t, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The server now packs with eepq, and changes one path.
+	tr, err = New(eepqCfg, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, de := newDirEntry("/orig/sub2/new", isDir, eepqCfg)
+	if _, err := tr.Put(p, de); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, userName+"/orig/sub2/new/")
+	sort.Strings(want)
+	mixed := 0
+	entries, _, err := tr.List(mkpath(t, userName+"/orig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Packing == upspin.EEPack {
+			mixed++
+		}
+	}
+	if mixed == 0 {
+		t.Fatal("the tree is not mixed: no ee directory left under /orig")
+	}
+
+	tr, err = New(eepqCfg, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Repack(eepqCfg); err != nil {
+		t.Fatalf("Repack: %v", err)
+	}
+	tr, err = New(eepqCfg, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := walk(t, tr, upspin.EEPQPack)
+	if err != nil {
+		t.Fatalf("after the repack: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("after the repack: got %q, want %q", got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("after the repack: got %q, want %q", got, want)
+		}
+	}
+}
+
 // TestRepackChecksConfig checks that Repack refuses a config for another
 // server user, or with a packing that is not registered.
 func TestRepackChecksConfig(t *testing.T) {

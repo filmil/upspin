@@ -240,7 +240,7 @@ func startRepack(serverConfig *subcmd.ServerConfig, f upspin.Factotum, storeCfg,
 			for name, err := range res.Failed {
 				log.Error.Printf("-repack_dir_trees: %s: %v", name, err)
 			}
-			log.Error.Printf("-repack_dir_trees: FAILED: %s. Fix the cause and run again: done trees are skipped.", summary)
+			log.Error.Printf("-repack_dir_trees: FAILED: %s. Fix the cause and run again: a run rewrites every tree, so repeating it is safe.", summary)
 			return
 		}
 		log.Printf("-repack_dir_trees: DONE: %s. Restart without -repack_dir_trees.", summary)
