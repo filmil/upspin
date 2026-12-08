@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"upspin.io/bind"
@@ -417,7 +418,7 @@ var _ upspin.KeyServer = (*dummyKey)(nil)
 
 func (d *dummyKey) Lookup(userName upspin.UserName) (*upspin.User, error) {
 	const op errors.Op = "pack/ee.dummyKey.Lookup"
-	if key, ok := publishedKeys[userName]; ok {
+	if key, ok := publishedKey(userName); ok {
 		d.returnedKeys++
 		return &upspin.User{Name: userName, PublicKey: key}, nil
 	}
@@ -1410,15 +1411,71 @@ func TestConfusionOperations(t *testing.T) {
 // publishedKeys overrides what every dummyKey returns, for tests that
 // emulate a user publishing a new key. bind caches the dialed key server,
 // so changing a fresh dummyKey would not reach a config dialed earlier.
-var publishedKeys = map[upspin.UserName]upspin.PublicKey{}
+var publishedKeys struct {
+	sync.Mutex
+	m map[upspin.UserName]upspin.PublicKey
+}
+
+func publishedKey(user upspin.UserName) (upspin.PublicKey, bool) {
+	publishedKeys.Lock()
+	defer publishedKeys.Unlock()
+	key, ok := publishedKeys.m[user]
+	return key, ok
+}
 
 // publishKey makes the key server return key for user, as it does once
 // that user has run "upspin keygen -rotate" and published the new key,
-// until the test ends.
+// until the test ends, when any earlier override comes back.
 func publishKey(t *testing.T, user upspin.UserName, key upspin.PublicKey) {
 	t.Helper()
-	publishedKeys[user] = key
-	t.Cleanup(func() { delete(publishedKeys, user) })
+	publishedKeys.Lock()
+	defer publishedKeys.Unlock()
+	if publishedKeys.m == nil {
+		publishedKeys.m = map[upspin.UserName]upspin.PublicKey{}
+	}
+	old, had := publishedKeys.m[user]
+	publishedKeys.m[user] = key
+	t.Cleanup(func() {
+		publishedKeys.Lock()
+		defer publishedKeys.Unlock()
+		if had {
+			publishedKeys.m[user] = old
+		} else {
+			delete(publishedKeys.m, user)
+		}
+	})
+}
+
+// newFactotum makes a factotum from test users' key files: the public and
+// secret keys of user, and the archives of the users in archives, in
+// order, newest first.
+func newFactotum(t *testing.T, user string, archives ...string) upspin.Factotum {
+	t.Helper()
+	var archive []byte
+	for _, a := range archives {
+		b := readTestKey(t, a, "secret2.upspinkey")
+		if len(b) > 0 && b[len(b)-1] != '\n' {
+			b = append(b, '\n')
+		}
+		archive = append(archive, b...)
+	}
+	f, err := factotum.NewFromKeys(readTestKey(t, user, "public.upspinkey"), readTestKey(t, user, "secret.upspinkey"), archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// wantVerifyError checks that err is Unpack's signature error, so that a
+// test of a refused signature does not pass on some other failure.
+func wantVerifyError(t *testing.T, err error, what string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: no error", what)
+	}
+	if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("%s: got %v, want a signature that does not verify", what, err)
+	}
 }
 
 // readTestKey reads one key file of a test user in key/testdata.
@@ -1438,15 +1495,6 @@ func readTestKey(t *testing.T, dir, name string) []byte {
 // the one that broke the Drive server: a classic p256 key rotated to a
 // post-quantum one, with data packed under the classic key.
 func TestUnpackAfterRotation(t *testing.T) {
-	// A user who rotated from joe's classic key to pqjoe's post-quantum
-	// one: joe2's archive holds joe's key pair.
-	classicToPQ, err := factotum.NewFromKeys(
-		readTestKey(t, "pqjoe", "public.upspinkey"),
-		readTestKey(t, "pqjoe", "secret.upspinkey"),
-		readTestKey(t, "joe2", "secret2.upspinkey"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name    string
 		user    upspin.UserName
@@ -1454,21 +1502,19 @@ func TestUnpackAfterRotation(t *testing.T) {
 		rotated func(t *testing.T) upspin.Factotum
 	}{
 		{"classic", "joe@upspin.io", upspin.EEPack, func(t *testing.T) upspin.Factotum {
-			f, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "joe2"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			return f
+			return newFactotum(t, "joe2", "joe2")
 		}},
 		{"post-quantum", pqJoe, upspin.EEPQPack, func(t *testing.T) upspin.Factotum {
-			f, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "pqjoe2"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			return f
+			return newFactotum(t, "pqjoe2", "pqjoe2")
 		}},
+		// joe2's archive holds joe's classic key pair.
 		{"classic to post-quantum", "joe@upspin.io", upspin.EEPack, func(t *testing.T) upspin.Factotum {
-			return classicToPQ
+			return newFactotum(t, "pqjoe", "joe2")
+		}},
+		// Two rotations, joe -> pqjoe -> pqjoe2, with the entry from
+		// before the first: its key is the older of two archived ones.
+		{"two rotations back", "joe@upspin.io", upspin.EEPack, func(t *testing.T) upspin.Factotum {
+			return newFactotum(t, "pqjoe2", "pqjoe2", "joe2")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1482,9 +1528,52 @@ func TestUnpackAfterRotation(t *testing.T) {
 			if f2.PublicKey() == cfg.Factotum().PublicKey() {
 				t.Fatal("the rotated factotum has the old key")
 			}
-			// The user's own key comes from the factotum, not the key server.
+			// A full rotation: the new factotum, and the new key on the
+			// key server. Unpack takes the reader's own key from the
+			// factotum, but the key server must not matter either way.
 			cfg = config.SetFactotum(cfg, f2)
+			publishKey(t, tc.user, f2.PublicKey())
 			if got := string(unpackBlob(t, cfg, packer, d, cipher)); got != text {
+				t.Errorf("got %q, want %q", got, text)
+			}
+		})
+	}
+}
+
+// TestRotatedReader checks that a reader who rotated still reads another
+// writer's entry that was shared with the reader's old key: the wrapped
+// key is found in the reader's archive, and the signature is the other
+// writer's, checked against the key server as usual.
+func TestRotatedReader(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		writer, reader upspin.UserName
+		packing        upspin.Packing
+		rotated        func(t *testing.T) upspin.Factotum
+	}{
+		{"classic", "bob@upspin.io", "joe@upspin.io", upspin.EEPack, func(t *testing.T) upspin.Factotum {
+			return newFactotum(t, "joe2", "joe2")
+		}},
+		{"post-quantum", pqBob, pqJoe, upspin.EEPQPack, func(t *testing.T) upspin.Factotum {
+			return newFactotum(t, "pqjoe2", "pqjoe2")
+		}},
+		{"classic to post-quantum", "bob@upspin.io", "joe@upspin.io", upspin.EEPack, func(t *testing.T) upspin.Factotum {
+			return newFactotum(t, "pqjoe", "joe2")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const text = "shared before the reader rotated"
+			name := upspin.PathName(tc.writer + "/for_reader")
+			writerCfg, packer := setupPacking(tc.writer, tc.packing)
+			readerCfg, _ := setupPacking(tc.reader, tc.packing)
+			d := &upspin.DirEntry{Name: name, SignedName: name, Writer: tc.writer}
+			cipher := packBlob(t, writerCfg, packer, d, []byte(text))
+			shareBlob(t, writerCfg, packer, []upspin.PublicKey{writerCfg.Factotum().PublicKey(), readerCfg.Factotum().PublicKey()}, &d.Packdata)
+
+			f2 := tc.rotated(t)
+			readerCfg = config.SetFactotum(readerCfg, f2)
+			publishKey(t, tc.reader, f2.PublicKey())
+			if got := string(unpackBlob(t, readerCfg, packer, d, cipher)); got != text {
 				t.Errorf("got %q, want %q", got, text)
 			}
 		})
@@ -1497,42 +1586,40 @@ func TestUnpackAfterRotation(t *testing.T) {
 // signed with the old key until it is countersigned, even when that
 // reader's own archive holds the signing key.
 func TestRotatedWriterNotTrustedByOthers(t *testing.T) {
-	const (
-		joe  upspin.UserName = "joe@upspin.io"
-		bob  upspin.UserName = "bob@upspin.io"
-		name                 = upspin.PathName(joe + "/for_bob")
-	)
-	joeCfg, packer := setup(joe)
-	bobCfg, _ := setup(bob)
-	d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
-	cipher := packBlob(t, joeCfg, packer, d, []byte("for bob"))
-	shareBlob(t, joeCfg, packer, []upspin.PublicKey{joeCfg.Factotum().PublicKey(), bobCfg.Factotum().PublicKey()}, &d.Packdata)
+	for _, tc := range []struct {
+		writer, reader upspin.UserName
+		packing        upspin.Packing
+		rotatedDir     string // the writer's new keys, archiving the old
+		readerDir      string // the reader's keys
+	}{
+		{"joe@upspin.io", "bob@upspin.io", upspin.EEPack, "joe2", "bob"},
+		{pqJoe, pqBob, upspin.EEPQPack, "pqjoe2", "pqbob"},
+	} {
+		t.Run(tc.packing.String(), func(t *testing.T) {
+			name := upspin.PathName(tc.writer + "/for_reader")
+			writerCfg, packer := setupPacking(tc.writer, tc.packing)
+			readerCfg, _ := setupPacking(tc.reader, tc.packing)
+			d := &upspin.DirEntry{Name: name, SignedName: name, Writer: tc.writer}
+			cipher := packBlob(t, writerCfg, packer, d, []byte("for the reader"))
+			shareBlob(t, writerCfg, packer, []upspin.PublicKey{writerCfg.Factotum().PublicKey(), readerCfg.Factotum().PublicKey()}, &d.Packdata)
 
-	f2, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "joe2"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Bob reads it while the key server still has joe's old key...
-	if got := string(unpackBlob(t, bobCfg, packer, d, cipher)); got != "for bob" {
-		t.Fatalf("before the rotation: got %q", got)
-	}
-	// ...but not once it has joe's new one.
-	publishKey(t, joe, f2.PublicKey())
-	if _, err := packer.Unpack(bobCfg, d); err == nil {
-		t.Fatal("bob read an entry signed with joe's old key after joe rotated")
-	}
+			// The reader reads it while the key server still has the
+			// writer's old key...
+			if got := string(unpackBlob(t, readerCfg, packer, d, cipher)); got != "for the reader" {
+				t.Fatalf("before the rotation: got %q", got)
+			}
+			// ...but not once it has the writer's new one.
+			publishKey(t, tc.writer, newFactotum(t, tc.rotatedDir).PublicKey())
+			_, err := packer.Unpack(readerCfg, d)
+			wantVerifyError(t, err, "the reader after the writer rotated")
 
-	// Nor does the reader's own previous key count for another writer's
-	// entry. Here bob's archive holds the very key that signed it, joe's
-	// old one (joe2's archive), so only the writer check refuses it.
-	bobWithJoesOldKey, err := factotum.NewFromKeys(
-		readTestKey(t, "bob", "public.upspinkey"),
-		readTestKey(t, "bob", "secret.upspinkey"),
-		readTestKey(t, "joe2", "secret2.upspinkey"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := packer.Unpack(config.SetFactotum(bobCfg, bobWithJoesOldKey), d); err == nil {
-		t.Fatal("a reader's previous key was accepted for another writer's entry")
+			// Nor does a key in the reader's own archive count for
+			// another writer's entry. Here the reader's archive holds
+			// the very key that signed it, the writer's old one, so only
+			// the writer check refuses it.
+			withWritersOldKey := newFactotum(t, tc.readerDir, tc.rotatedDir)
+			_, err = packer.Unpack(config.SetFactotum(readerCfg, withWritersOldKey), d)
+			wantVerifyError(t, err, "a reader holding the writer's old key")
+		})
 	}
 }
