@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"golang.org/x/crypto/hkdf"
@@ -450,6 +451,29 @@ func (f factotum) Pop() upspin.Factotum {
 // PublicKey returns the user's latest public key.
 func (f factotum) PublicKey() upspin.PublicKey {
 	return f.keys[f.current].public
+}
+
+// ArchivedPublicKeys returns the public keys that f holds besides its
+// current one, the earlier keys from secret2.upspinkey, in a fixed order.
+// It returns nil for a Factotum that this package did not make.
+func ArchivedPublicKeys(uf upspin.Factotum) []upspin.PublicKey {
+	var f factotum
+	switch v := uf.(type) {
+	case factotum:
+		f = v
+	case *factotum:
+		f = *v
+	default:
+		return nil
+	}
+	var keys []upspin.PublicKey
+	for h, k := range f.keys {
+		if h != f.current {
+			keys = append(keys, k.public)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	return keys
 }
 
 // PublicKeyFromHash returns the user's public key with matching keyHash.
