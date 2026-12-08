@@ -406,6 +406,16 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 	return nil, errors.E(op, errors.CannotDecrypt, d.Name, me)
 }
 
+// findWrap returns the wrapped key for the key with hash keyHash.
+func findWrap(wraps []wrappedKey, keyHash []byte) (wrappedKey, bool) {
+	for _, w := range wraps {
+		if bytes.Equal(keyHash, w.keyHash) {
+			return w, true
+		}
+	}
+	return wrappedKey{}, false
+}
+
 // chooseWrap returns the index of the wrapped key that f can open, or -1.
 // A key wrapped for all users or for f's current key comes first, as
 // before. Failing that, a key wrapped for one of f's archived keys
@@ -724,25 +734,20 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		return errors.E(op, d.Name, errors.Invalid, err)
 	}
 
-	// Get the data key from any wrapped key f can open: one wrapped for
-	// the old key, which f holds in its archive, or, if the entry was
-	// shared again after the rotation, for the new key or all users. Any
-	// of them gives the same data key, and the old signature below is
-	// checked over it either way.
-	i := chooseWrap(f, pd.wrap)
-	if i < 0 {
+	// Get the wrapped key for the old key, which f holds in its archive.
+	// If the entry was shared again after the rotation, it has none, so
+	// take the one for f's current (new) key. Either gives the same data
+	// key, and the old signature below is checked over it.
+	w, ok := findWrap(pd.wrap, factotum.KeyHash(oldKey))
+	if !ok {
+		w, ok = findWrap(pd.wrap, factotum.KeyHash(f.PublicKey()))
+	}
+	if !ok {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)
 	}
-	w := pd.wrap[i]
-	dkey := w.dkey
-	if !bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
-		dkey, err = aesUnwrap(ee.packing, f, w)
-		if err != nil {
-			return errors.E(op, errors.CannotDecrypt, d.Name, err)
-		}
-	}
-	if len(dkey) != aesKeyLen {
-		return errors.E(op, d.Name, errKeyLength)
+	dkey, err := aesUnwrap(ee.packing, f, w)
+	if err != nil {
+		return errors.E(op, errors.CannotDecrypt, d.Name, err)
 	}
 
 	// Verify existing signature with oldKey.
