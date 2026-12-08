@@ -1467,14 +1467,15 @@ func newFactotum(t *testing.T, user string, archives ...string) upspin.Factotum 
 	return f
 }
 
-// wantVerifyError checks that err is Unpack's signature error, so that a
+// wantVerifyError checks that err is a signature error, so that a
 // test of a refused signature does not pass on some other failure.
 func wantVerifyError(t *testing.T, err error, what string) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("%s: no error", what)
 	}
-	if !strings.Contains(err.Error(), "does not verify") {
+	// Unpack says "does not verify", Countersign "unable to verify".
+	if !strings.Contains(err.Error(), "verify") {
 		t.Fatalf("%s: got %v, want a signature that does not verify", what, err)
 	}
 }
@@ -1550,68 +1551,87 @@ func TestUnpackAfterRotation(t *testing.T) {
 	}
 }
 
-// TestOwnerAfterRotation covers the owner's own entries after a rotation
-// (joe -> joe2 and pqjoe -> pqjoe2, the old key archived) that are still
-// signed with the old key: as written, re-shared with the new key, or
-// readable by all users. All are refused until countersigned, even though
-// the old key is in the owner's archive, and read after it. A changed
-// entry stays refused.
+// TestOwnerAfterRotation covers the owner's own entries after a rotation,
+// still signed with the old key: as written, re-shared with the new key,
+// or readable by all users. All are refused until countersigned, even
+// though the old key is in the owner's archive, and read after it. An
+// entry changed after signing cannot be countersigned and stays refused,
+// and only a factotum that holds the old key may countersign.
 func TestOwnerAfterRotation(t *testing.T) {
 	const text = "the owner's own entry"
-	type user struct {
-		name    upspin.UserName
-		rotated string // key/testdata dir with the new key, archiving the old
+	type rotation struct {
+		name    string
+		user    upspin.UserName
 		packing upspin.Packing
+		// newKeys is the key/testdata dir with the new key; the old one
+		// is archived from the archives dirs.
+		newKeys  string
+		archives []string
 	}
-	for _, u := range []user{{"joe@upspin.io", "joe2", upspin.EEPack}, {pqJoe, "pqjoe2", upspin.EEPQPack}} {
-		for _, tc := range []struct {
-			name    string
-			prepare func(t *testing.T, cfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
-			changed bool
-		}{
-			{"as written", func(*testing.T, upspin.Config, upspin.Config, upspin.Packer, *upspin.DirEntry) {}, false},
-			{"re-shared with the new key", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
-				shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
-			}, false},
-			{"readable by all users", func(t *testing.T, cfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
-				shareBlob(t, cfg, packer, []upspin.PublicKey{cfg.Factotum().PublicKey(), upspin.AllUsersKey}, &d.Packdata)
-			}, false},
-			{"changed after signing", func(t *testing.T, _, _ upspin.Config, _ upspin.Packer, d *upspin.DirEntry) {
-				d.Time++
-			}, true},
-		} {
-			t.Run(u.packing.String()+"/"+tc.name, func(t *testing.T) {
-				name := upspin.PathName(u.name + "/own_entry")
-				cfg, packer := setupPacking(u.name, u.packing)
-				oldKey := cfg.Factotum().PublicKey()
-				d := &upspin.DirEntry{Name: name, SignedName: name, Writer: u.name}
-				cipher := packBlob(t, cfg, packer, d, []byte(text))
+	rotations := []rotation{
+		{"classic", "joe@upspin.io", upspin.EEPack, "joe2", []string{"joe2"}},
+		{"post-quantum", pqJoe, upspin.EEPQPack, "pqjoe2", []string{"pqjoe2"}},
+		{"classic to post-quantum", "joe@upspin.io", upspin.EEPack, "pqjoe", []string{"joe2"}},
+	}
+	type state struct {
+		name    string
+		prepare func(t *testing.T, cfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
+	}
+	states := []state{
+		{"as written", func(*testing.T, upspin.Config, upspin.Config, upspin.Packer, *upspin.DirEntry) {}},
+		{"re-shared with the new key", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+			shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
+		}},
+		{"readable by all users", func(t *testing.T, cfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+			shareBlob(t, cfg, packer, []upspin.PublicKey{cfg.Factotum().PublicKey(), upspin.AllUsersKey}, &d.Packdata)
+		}},
+	}
+	for _, r := range rotations {
+		for _, st := range states {
+			for _, changed := range []bool{false, true} {
+				name := r.name + "/" + st.name
+				if changed {
+					name += "/changed after signing"
+				}
+				t.Run(name, func(t *testing.T) {
+					p := upspin.PathName(r.user + "/own_entry")
+					cfg, packer := setupPacking(r.user, r.packing)
+					oldKey := cfg.Factotum().PublicKey()
+					d := &upspin.DirEntry{Name: p, SignedName: p, Writer: r.user}
+					cipher := packBlob(t, cfg, packer, d, []byte(text))
 
-				rotated := newFactotum(t, u.rotated, u.rotated)
-				rotatedCfg := config.SetFactotum(cfg, rotated)
-				publishKey(t, u.name, rotated.PublicKey())
-				tc.prepare(t, cfg, rotatedCfg, packer, d)
-
-				_, err := packer.Unpack(rotatedCfg, d)
-				wantVerifyError(t, err, "before the countersign")
-
-				err = packer.Countersign(oldKey, rotated, d)
-				if tc.changed {
-					// The old signature does not verify, so the countersign
-					// fails, or adds nothing that verifies.
-					if err == nil {
-						_, err = packer.Unpack(rotatedCfg, d)
-						wantVerifyError(t, err, "a changed entry after the countersign")
+					rotated := newFactotum(t, r.newKeys, r.archives...)
+					rotatedCfg := config.SetFactotum(cfg, rotated)
+					publishKey(t, r.user, rotated.PublicKey())
+					st.prepare(t, cfg, rotatedCfg, packer, d)
+					if changed {
+						d.Time++
 					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Countersign: %v", err)
-				}
-				if got := string(unpackBlob(t, rotatedCfg, packer, d, cipher)); got != text {
-					t.Errorf("after the countersign: got %q, want %q", got, text)
-				}
-			})
+
+					_, err := packer.Unpack(rotatedCfg, d)
+					wantVerifyError(t, err, "before the countersign")
+
+					// Without the old key, no countersign: here the new
+					// key with nothing archived.
+					if err := packer.Countersign(oldKey, newFactotum(t, r.newKeys), d); !errors.Is(errors.CannotDecrypt, err) {
+						t.Errorf("Countersign by a factotum without the old key: got %v, want CannotDecrypt", err)
+					}
+
+					err = packer.Countersign(oldKey, rotated, d)
+					if changed {
+						wantVerifyError(t, err, "Countersign of a changed entry")
+						_, err = packer.Unpack(rotatedCfg, d)
+						wantVerifyError(t, err, "a changed entry after the failed countersign")
+						return
+					}
+					if err != nil {
+						t.Fatalf("Countersign: %v", err)
+					}
+					if got := string(unpackBlob(t, rotatedCfg, packer, d, cipher)); got != text {
+						t.Errorf("after the countersign: got %q, want %q", got, text)
+					}
+				})
+			}
 		}
 	}
 }
@@ -1658,8 +1678,8 @@ func TestRotatedReader(t *testing.T) {
 
 // TestRotatedWriterNotTrustedByOthers checks that a reader, who knows only
 // the writer's new key from the key server, refuses an entry signed with
-// the writer's old key until it is countersigned, even when the reader's
-// own archive holds the signing key.
+// the writer's old key, even when the reader's own archive holds the
+// signing key, and reads it once the writer has countersigned it.
 func TestRotatedWriterNotTrustedByOthers(t *testing.T) {
 	for _, tc := range []struct {
 		writer, reader upspin.UserName
@@ -1695,6 +1715,14 @@ func TestRotatedWriterNotTrustedByOthers(t *testing.T) {
 			withWritersOldKey := newFactotum(t, tc.readerDir, tc.rotatedDir)
 			_, err = packer.Unpack(config.SetFactotum(readerCfg, withWritersOldKey), d)
 			wantVerifyError(t, err, "a reader holding the writer's old key")
+
+			// The writer countersigns with the new key; now it reads.
+			if err := packer.Countersign(writerCfg.Factotum().PublicKey(), newFactotum(t, tc.rotatedDir, tc.rotatedDir), d); err != nil {
+				t.Fatalf("Countersign: %v", err)
+			}
+			if got := string(unpackBlob(t, readerCfg, packer, d, cipher)); got != "for the reader" {
+				t.Errorf("after the countersign: got %q", got)
+			}
 		})
 	}
 }
