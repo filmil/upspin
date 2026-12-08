@@ -1732,10 +1732,8 @@ func TestRotatedWriterNotTrustedByOthers(t *testing.T) {
 // only wrapped key stays the one for joe's first key, which the second
 // countersign finds in the archive.
 func TestCountersignChain(t *testing.T) {
-	const (
-		joe  upspin.UserName = "joe@upspin.io"
-		text                 = "written under the first key"
-	)
+	const joe upspin.UserName = "joe@upspin.io"
+	const text = "written under the first key"
 	name := upspin.PathName(joe + "/chain")
 	cfg, packer := setup(joe)
 	key0 := cfg.Factotum().PublicKey()
