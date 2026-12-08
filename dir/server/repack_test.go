@@ -5,21 +5,22 @@
 package server
 
 import (
+	"crypto/ecdsa"
 	"os"
 	"testing"
 
 	"upspin.io/bind"
 	"upspin.io/config"
-	"upspin.io/errors"
 	"upspin.io/factotum"
+	"upspin.io/pack"
 	"upspin.io/test/testutil"
 	"upspin.io/upspin"
 )
 
-// TestRepackTrees writes two users' trees with the server's key, rotates the
-// key, and repacks every tree in the log directory: a server with the new
-// key then reads them all, a second run skips them, and a run without an
-// old key to read with is refused.
+// TestRepackTrees writes two users' trees with the server's key, one of them
+// left in the log only, rotates the key, and repacks every tree in the log
+// directory: a server with the new key then reads them all, and a second
+// run skips them. A third run changes only the packing, to eepq.
 func TestRepackTrees(t *testing.T) {
 	read := func(dir, name string) []byte {
 		b, err := os.ReadFile(testutil.Repo("key", "testdata", dir, name))
@@ -80,12 +81,16 @@ func TestRepackTrees(t *testing.T) {
 				t.Fatalf("%s%s: %v", u, dir, err)
 			}
 		}
-		tr, err := s.loadTreeFor(u)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tr.Flush(); err != nil {
-			t.Fatal(err)
+		// The second user's tree stays in the log: Repack writes what
+		// the log recovers.
+		if u == users[0] {
+			tr, err := s.loadTreeFor(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.Flush(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := s.closeTree(u); err != nil {
 			t.Fatal(err)
@@ -101,44 +106,83 @@ func TestRepackTrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	newCfg := config.SetFactotum(cfg, rotated)
-	readCfg := config.SetFactotum(cfg, rotated.Pop())
 	for _, u := range append([]upspin.UserName{serverUser}, users...) {
 		putKey(u, rotated.PublicKey())
 	}
 
-	if _, err := RepackTrees(newCfg, newCfg, logOpt); !errors.Is(errors.Invalid, err) {
-		t.Errorf("RepackTrees with the same key to read and write: got %v, want Invalid", err)
-	}
-
-	done, err := RepackTrees(readCfg, newCfg, logOpt)
-	if err != nil {
-		t.Fatalf("RepackTrees: %v", err)
-	}
-	for _, u := range users {
-		if done[u] != 3 {
-			t.Errorf("%s: %d directories rewritten, want 3", u, done[u])
+	check := func(run string, res *RepackResult, err error, rewritten int) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: RepackTrees: %v", run, err)
+		}
+		for _, u := range users {
+			if got := res.Rewritten[u]; got != rewritten {
+				t.Errorf("%s: %s: %d directories rewritten, want %d", run, u, got, rewritten)
+			}
+		}
+		if rewritten == 0 && len(res.Skipped) != len(users) {
+			t.Errorf("%s: skipped %v, want %v", run, res.Skipped, users)
+		}
+		if len(res.Failed) != 0 {
+			t.Errorf("%s: failed: %v", run, res.Failed)
 		}
 	}
+	readsAll := func(run string, cfg upspin.Config) {
+		t.Helper()
+		srv, err := New(cfg, logOpt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range users {
+			if _, err := dial(srv, u).Lookup(upspin.PathName(u) + "/a/b"); err != nil {
+				t.Errorf("%s: %s/a/b: %v", run, u, err)
+			}
+		}
+	}
+
+	res, err := RepackTrees(newCfg, logOpt)
+	check("first run", res, err, 3)
+	readsAll("after the first run", newCfg)
 
 	// A second run finds nothing to do.
-	done, err = RepackTrees(readCfg, newCfg, logOpt)
-	if err != nil {
-		t.Fatalf("second RepackTrees: %v", err)
-	}
-	for _, u := range users {
-		if done[u] != 0 {
-			t.Errorf("second run: %s: %d directories rewritten, want 0", u, done[u])
-		}
-	}
+	res, err = RepackTrees(newCfg, logOpt)
+	check("second run", res, err, 0)
 
-	// A server with the new key reads every tree.
-	srv2, err := New(newCfg, logOpt)
+	// A third run changes only the packing, with the same key: every
+	// owner has a post-quantum key now.
+	pack.SetEnabled(upspin.EEPQPack, true)
+	t.Cleanup(func() { pack.SetEnabled(upspin.EEPQPack, false) })
+	eepqCfg := config.SetPacking(newCfg, upspin.EEPQPack)
+	res, err = RepackTrees(eepqCfg, logOpt)
+	check("eepq run", res, err, 3)
+	readsAll("after the eepq run", eepqCfg)
+}
+
+// TestReadFactotum checks that the factotum RepackTrees reads with has the
+// old key as its own, and signs requests to servers with the current one.
+func TestReadFactotum(t *testing.T) {
+	oldF, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "joe"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, u := range users {
-		if _, err := dial(srv2, u).Lookup(upspin.PathName(u) + "/a/b"); err != nil {
-			t.Errorf("after the repack, %s/a/b: %v", u, err)
-		}
+	newF, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "joe2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := readFactotum{Factotum: newF.Pop(), signer: newF}
+	if f.PublicKey() != oldF.PublicKey() {
+		t.Fatal("readFactotum's own key is not the old key")
+	}
+	hash := make([]byte, 32)
+	sig, err := f.Sign(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := factotum.ParsePublicKey(newF.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ecdsa.Verify(newKey, hash, sig.R, sig.S) {
+		t.Error("readFactotum did not sign with the current key")
 	}
 }

@@ -14,74 +14,87 @@ import (
 // with cfg: its factotum's current key, and its packing. It returns the
 // number of directories rewritten.
 //
-// It is for a rotation of the directory server's key (issue 155). The tree
-// must have been opened with a config whose factotum has the key the
-// blocks were written with as its current key (for example, after a
-// rotation, the server's factotum after Pop), so that Repack can read and
-// verify every block before rewriting it. This is the one place where the
-// old key is trusted, once, on the operator's explicit request; a tree
-// opened with the new key never verifies a block signed with the old one.
+// It is for a rotation of the directory server's key, or a change of the
+// packing of directory blocks (issue 155). The tree must have been opened
+// with a config that reads its blocks as they are: after a rotation, one
+// whose factotum has the key the blocks were written with as its current
+// key. Repack reads and verifies every block with it, once, and writes
+// nothing with it; this is the one place where an old key is trusted, on
+// the operator's explicit request. Entries the log recovered when the tree
+// was opened are written with cfg too.
 //
-// After Repack, the tree uses cfg for everything, and its blocks verify
-// with cfg's key only. A tree with no root is left as it is.
+// Every directory is held in memory until all are written, and the old
+// blocks stay in the store, unreferenced.
+//
+// After Repack, the tree uses cfg for everything. On an error the tree is
+// left half changed and must not be used further. A tree with no root is
+// left as it is.
 func (t *Tree) Repack(cfg upspin.Config) (dirs int, err error) {
 	const op errors.Op = "dir/server/tree.Repack"
 	if cfg == nil || cfg.Factotum() == nil {
 		return 0, errors.E(op, errors.Invalid, "nil config or factotum")
 	}
-	if cfg.UserName() != t.config.UserName() {
-		return 0, errors.E(op, errors.Invalid, errors.Errorf("config is for %s, the tree's server is %s", cfg.UserName(), t.config.UserName()))
-	}
 	packer := pack.Lookup(cfg.Packing())
-	if packer == nil {
-		return 0, errors.E(op, errors.Invalid, errors.Errorf("no packing %s registered", cfg.Packing()))
+	if packer == nil || !pack.Enabled(cfg.Packing()) {
+		return 0, errors.E(op, errors.Invalid, errors.Errorf("packing %s is not registered or not enabled", cfg.Packing()))
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if cfg.UserName() != t.config.UserName() {
+		return 0, errors.E(op, errors.Invalid, errors.Errorf("config is for %s, the tree's server is %s", cfg.UserName(), t.config.UserName()))
+	}
 	if err := t.loadRoot(); errors.Is(errors.NotExist, err) {
 		return 0, nil
 	} else if err != nil {
 		return 0, errors.E(op, err)
 	}
-	// Write out what the log recovered, still with the old key, so that
-	// no node is dirty while the whole tree is read.
-	if err := t.flush(); err != nil {
-		return 0, errors.E(op, err)
-	}
 
-	// Read every directory with the old key, verifying each block.
+	// Read every directory with the tree's config, verifying each block.
+	// A dirty node, recovered from the log, is already in memory.
 	type dir struct {
 		n     *node
 		level int
 	}
 	var all []dir
 	maxLevel := 0
-	err = t.traverse(t.root, 0, func(n *node, level int) error {
-		if n.entry.IsDir() {
-			all = append(all, dir{n, level})
-			if level > maxLevel {
-				maxLevel = level
+	var walk func(n *node, level int) error
+	walk = func(n *node, level int) error {
+		if !n.entry.IsDir() {
+			return nil
+		}
+		all = append(all, dir{n, level})
+		if level > maxLevel {
+			maxLevel = level
+		}
+		if n.kids == nil && !n.dirty && len(n.entry.Blocks) > 0 {
+			if err := t.loadKids(n); err != nil {
+				return err
+			}
+		}
+		for _, kid := range n.kids {
+			if err := walk(kid, level+1); err != nil {
+				return err
 			}
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk(t.root, 0); err != nil {
 		return 0, errors.E(op, err)
 	}
 
-	// Rewrite all of them with the new key, deepest first (flush).
+	// Write all of them with cfg, deepest first (flush). A new sequence
+	// number, because the user's log saves a root only when its sequence
+	// changes, and every rewritten entry is a change to watchers.
 	t.config = cfg
 	t.packer = packer
+	t.sequence++
 	if len(t.dirtyNodes) < maxLevel+1 {
 		dirty := make([]map[*node]struct{}, maxLevel+1)
 		copy(dirty, t.dirtyNodes)
 		t.dirtyNodes = dirty
 	}
-	// A new sequence number: the user's log saves a root only when its
-	// sequence changes, and every rewritten entry is a change to watchers.
-	t.sequence++
 	for _, d := range all {
 		t.setNodeDirtyAt(d.level, d.n)
 	}

@@ -32,6 +32,14 @@ go_library(
 
 go_test(
     name = "upspinserver_test",
-    srcs = ["main_test.go"],
+    srcs = [
+        "main_test.go",
+        "repack_test.go",
+    ],
     embed = [":upspinserver"],
+    deps = [
+        "//config",
+        "//errors",
+        "//upspin",
+    ],
 )

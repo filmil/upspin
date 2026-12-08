@@ -5,10 +5,12 @@
 package server
 
 import (
+	"sort"
 	"strings"
 
 	"upspin.io/client/clientutil"
 	"upspin.io/cloud/storage"
+	"upspin.io/config"
 	"upspin.io/dir/server/serverlog"
 	"upspin.io/dir/server/tree"
 	"upspin.io/errors"
@@ -16,27 +18,36 @@ import (
 	"upspin.io/upspin"
 )
 
+// RepackResult reports what RepackTrees did with each user tree.
+type RepackResult struct {
+	// Rewritten holds the number of directories rewritten, per tree.
+	Rewritten map[upspin.UserName]int
+	// Skipped lists the trees with no root, or already signed with the
+	// current key and packed with cfg's packing.
+	Skipped []upspin.UserName
+	// Failed holds the error, per tree that could not be repacked.
+	Failed map[upspin.UserName]error
+}
+
 // RepackTrees rewrites every user tree in the server's log directory with
-// cfg: its factotum's current key and its packing (issue 155). It is run
-// once, on the operator's request, after a rotation of the server's key,
-// before the server serves directories again.
+// cfg: its factotum's current key, and its packing (issue 155). It is run
+// once, on the operator's request, after a rotation of the server's key or
+// to change the packing of directory blocks, before the server serves
+// directories again.
 //
-// readCfg reads the trees as they are: its factotum must have the key the
-// blocks were written with as its current key, normally cfg's factotum
-// after Pop. This is the one place where the server trusts its old key.
+// The trees are read with the previous key from the factotum's archive
+// (cfg.Factotum().Pop()), verifying every block once; with no previous
+// key, with the current key. This is the one place where the server
+// trusts its old key. Requests to the store authenticate with the current
+// key, so the key server must have it already.
 //
 // options are those of New: logDir=, backend= and the backend's options.
-// A tree that cfg already reads (repacked by an earlier run) is skipped,
-// so an interrupted run can be repeated. It returns, for each user, the
-// number of directories rewritten, and the first error, after trying every
-// tree.
-func RepackTrees(readCfg, cfg upspin.Config, options ...string) (map[upspin.UserName]int, error) {
+// A tree that is done already is skipped, so an interrupted run can be
+// repeated. Every tree is tried; the error reports how many failed.
+func RepackTrees(cfg upspin.Config, options ...string) (*RepackResult, error) {
 	const op errors.Op = "dir/server.RepackTrees"
-	if readCfg == nil || cfg == nil || readCfg.Factotum() == nil || cfg.Factotum() == nil {
+	if cfg == nil || cfg.Factotum() == nil {
 		return nil, errors.E(op, errors.Invalid, "nil config or factotum")
-	}
-	if readCfg.Factotum().PublicKey() == cfg.Factotum().PublicKey() {
-		return nil, errors.E(op, errors.Invalid, "the read and write keys are the same: is the old key in secret2.upspinkey?")
 	}
 	var (
 		logDir      string
@@ -64,52 +75,79 @@ func RepackTrees(readCfg, cfg upspin.Config, options ...string) (map[upspin.User
 			return nil, errors.E(op, err)
 		}
 	}
+	readCfg := config.SetFactotum(cfg, readFactotum{
+		Factotum: cfg.Factotum().Pop(),
+		signer:   cfg.Factotum(),
+	})
 
 	users, err := serverlog.ListUsers(logDir)
 	if err != nil {
 		return nil, errors.E(op, err)
 	}
-	done := make(map[upspin.UserName]int)
-	var firstErr error
-	for _, name := range users {
-		dirs, err := repackTree(readCfg, cfg, name, logDir, store)
-		if err != nil {
-			log.Error.Printf("%s: %s: %v", op, name, err)
-			if firstErr == nil {
-				firstErr = errors.E(op, name, err)
-			}
-			continue
-		}
-		done[name] = dirs
-		log.Info.Printf("%s: %s: %d directories rewritten", op, name, dirs)
+	sort.Slice(users, func(i, j int) bool { return users[i] < users[j] })
+	res := &RepackResult{
+		Rewritten: make(map[upspin.UserName]int),
+		Failed:    make(map[upspin.UserName]error),
 	}
-	return done, firstErr
+	for _, name := range users {
+		dirs, skipped, err := repackTree(readCfg, cfg, name, logDir, store)
+		switch {
+		case err != nil:
+			log.Error.Printf("%s: %s: %v", op, name, err)
+			res.Failed[name] = err
+		case skipped:
+			res.Skipped = append(res.Skipped, name)
+		default:
+			res.Rewritten[name] = dirs
+			log.Info.Printf("%s: %s: %d directories rewritten", op, name, dirs)
+		}
+	}
+	if len(res.Failed) > 0 {
+		return res, errors.E(op, errors.Errorf("%d of %d trees failed", len(res.Failed), len(users)))
+	}
+	return res, nil
 }
 
-// repackTree repacks the tree of one user. It returns 0 for a tree with no
-// root, or one that cfg already reads.
-func repackTree(readCfg, cfg upspin.Config, name upspin.UserName, logDir string, store storage.Storage) (int, error) {
+// readFactotum reads with one key, the old one, and signs requests to
+// servers with another, the current one: the store checks that signature
+// against the key server, which has only the current key. Nothing is
+// packed with it, so FileSign is never used.
+type readFactotum struct {
+	upspin.Factotum // the old key
+	signer          upspin.Factotum
+}
+
+// Sign implements upspin.Factotum.
+func (f readFactotum) Sign(hash []byte) (upspin.Signature, error) {
+	return f.signer.Sign(hash)
+}
+
+// repackTree repacks the tree of one user. It reports skipped for a tree
+// with no root, or whose root cfg already reads and is packed with cfg's
+// packing.
+func repackTree(readCfg, cfg upspin.Config, name upspin.UserName, logDir string, store storage.Storage) (dirs int, skipped bool, err error) {
 	// The root's backup in storage is named after the server's current
-	// key, so open the log with the new one: the next backup goes under
-	// the new name.
+	// key, so open the log with it: backups go under the new name.
 	user, err := serverlog.Open(name, logDir, cfg.Factotum(), store)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer user.Close()
 	root, err := user.Root()
 	if errors.Is(errors.NotExist, err) {
-		return 0, nil
+		return 0, true, nil
 	} else if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if _, err := clientutil.ReadAll(cfg, root); err == nil {
-		log.Info.Printf("dir/server.RepackTrees: %s: the root already reads with the new key; skipped", name)
-		return 0, nil
+	if root.Packing == cfg.Packing() {
+		if _, err := clientutil.ReadAll(cfg, root); err == nil {
+			return 0, true, nil
+		}
 	}
 	t, err := tree.New(readCfg, user)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return t.Repack(cfg)
+	dirs, err = t.Repack(cfg)
+	return dirs, false, err
 }

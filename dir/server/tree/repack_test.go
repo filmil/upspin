@@ -64,8 +64,9 @@ func publishKeys(t *testing.T, cfg upspin.Config, key upspin.PublicKey) {
 }
 
 // walk lists every name under the root of tr, with directories marked by a
-// trailing slash, sorted.
-func walk(t *testing.T, tr *Tree) ([]string, error) {
+// trailing slash, sorted. It also checks, if packing is not
+// UnassignedPack, that every directory entry has that packing.
+func walk(t *testing.T, tr *Tree, packing ...upspin.Packing) ([]string, error) {
 	t.Helper()
 	var names []string
 	var visit func(dir upspin.PathName) error
@@ -80,6 +81,9 @@ func walk(t *testing.T, tr *Tree) ([]string, error) {
 		}
 		for _, e := range entries {
 			if e.IsDir() {
+				if len(packing) > 0 && e.Packing != packing[0] {
+					t.Errorf("%s: packing %s, want %s", e.Name, e.Packing, packing[0])
+				}
 				names = append(names, string(e.Name)+"/")
 				if err := visit(e.Name); err != nil {
 					return err
@@ -160,7 +164,7 @@ func TestRepack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := walk(t, tr)
+			got, err := walk(t, tr, packing)
 			if err != nil {
 				t.Fatalf("after the repack: %v", err)
 			}
@@ -205,6 +209,10 @@ func TestRepackChecksConfig(t *testing.T) {
 	}
 	if _, err := tr.Repack(config.SetPacking(cfg, upspin.Packing(200))); !errors.Is(errors.Invalid, err) {
 		t.Errorf("Repack with an unregistered packing: got %v, want Invalid", err)
+	}
+	pack.SetEnabled(upspin.EEPQPack, false)
+	if _, err := tr.Repack(config.SetPacking(cfg, upspin.EEPQPack)); !errors.Is(errors.Invalid, err) {
+		t.Errorf("Repack with a disabled packing: got %v, want Invalid", err)
 	}
 	// A tree with no root is left alone.
 	if dirs, err := tr.Repack(cfg); err != nil || dirs != 0 {
