@@ -35,6 +35,9 @@ jobs:
       #
       # BCR verifies attestations at presubmit and this registry does not, so
       # BCR keeps them. Entries here simply have no attestations.json.
+      # Publishing to BCR is on demand (publish-bcr.yml, run by hand), so a
+      # release carries the two .intoto.jsonl assets only once it is
+      # published there.
       attest: false
       draft: false
     permissions:

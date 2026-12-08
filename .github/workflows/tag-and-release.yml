@@ -1,7 +1,12 @@
 name: Tag and Release
 
 # A release follows every push to main, and every release is published to
-# the Bazel Central Registry (publish-bcr below). The check job skips a run
+# the custom registry filmil/bazel-registry (publish-my-registry below).
+# Publishing to the Bazel Central Registry is on demand only: once this
+# workflow has finished for a release, run "Publish on Bazel Central
+# Registry" (publish-bcr.yml) by hand, at the release's tag:
+#   gh workflow run publish-bcr.yml -R filmil/upspin --ref vX.Y.Z -f tag_name=vX.Y.Z
+# That run also adds the release's attestation assets. The check job skips a run
 # with no commit since the last tag, unless a manual run sets force. The tag
 # job runs the tests before it tags.
 on:
@@ -244,18 +249,3 @@ jobs:
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-
-
-  # BCR is the only publish that attests, see the note in publish.yml. This job
-  # runs after that one rather than beside it, so that the order in which the
-  # two registries see a release stays fixed, and so that turning `attest` back
-  # on in publish.yml cannot silently produce two attesting publishes racing to
-  # overwrite the same two release assets.
-  publish-bcr:
-    needs: [tag, publish-my-registry]
-    if: ${{ needs.tag.outputs.tag_name != '' }}
-    uses: ./.github/workflows/publish-bcr.yml
-    with:
-      tag_name: ${{ needs.tag.outputs.tag_name }}
-    secrets:
-      BCR_PUBLISH_TOKEN: ${{ secrets.BCR_PUBLISH_TOKEN }}
