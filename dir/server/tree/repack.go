@@ -79,6 +79,9 @@ func (t *Tree) Repack(cfg upspin.Config) (dirs int, err error) {
 		copy(dirty, t.dirtyNodes)
 		t.dirtyNodes = dirty
 	}
+	// A new sequence number: the user's log saves a root only when its
+	// sequence changes, and every rewritten entry is a change to watchers.
+	t.sequence++
 	for _, d := range all {
 		t.setNodeDirtyAt(d.level, d.n)
 	}
