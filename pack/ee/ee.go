@@ -736,12 +736,6 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		return errors.E(op, d.Name, errors.Invalid, err)
 	}
 
-	// Only the holder of the old key may countersign for it: f must have
-	// it, in its archive after a rotation.
-	if _, err := f.PublicKeyFromHash(factotum.KeyHash(oldKey)); err != nil {
-		return errors.E(op, errors.CannotDecrypt, d.Name, "factotum does not hold the old key")
-	}
-
 	// Get the wrapped key for the old key. If the entry was shared again
 	// after the rotation, it has none, so take the one for f's current
 	// (new) key. Either gives the same data key, and the old signature
@@ -752,6 +746,11 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 	}
 	if !ok {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)
+	}
+	// Only the holder of the old key may countersign for it: f must have
+	// it, in its archive after a rotation.
+	if _, err := f.PublicKeyFromHash(factotum.KeyHash(oldKey)); err != nil {
+		return errors.E(op, errors.CannotDecrypt, d.Name, "factotum does not hold the old key")
 	}
 	dkey, err := aesUnwrap(ee.packing, f, w)
 	if err != nil {
