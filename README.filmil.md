@@ -192,8 +192,12 @@ move them all to `filmil_upspin`.
 
 ## Checks for Bazel Central Registry publication
 
-The module is published to the Bazel Central Registry (BCR), and these
-checks keep a release publishable.
+The module is published to the Bazel Central Registry (BCR) on demand only:
+run the "Publish on Bazel Central Registry" workflow (`publish-bcr.yml`) by
+hand with the tag to publish, for example with
+`gh workflow run publish-bcr.yml -R filmil/upspin -f tag_name=v46.6.0`.
+Every release still goes to the custom registry filmil/bazel-registry by
+itself. These checks keep a release publishable.
 
 * `integration/` is a separate Bazel module that depends on upspin, as an
   outside user would.
