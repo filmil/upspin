@@ -418,8 +418,9 @@ func findWrap(wraps []wrappedKey, keyHash []byte) (wrappedKey, bool) {
 	return wrappedKey{}, false
 }
 
-// findArchivedWrap returns a wrapped key for a key in f's archive; never
-// the one for all users.
+// findArchivedWrap returns a wrapped key for a key f holds, its current
+// one or one in its archive; never the one for all users. Countersign
+// calls it after looking for the current key, so it finds an archived one.
 func findArchivedWrap(f upspin.Factotum, wraps []wrappedKey) (wrappedKey, bool) {
 	for _, w := range wraps {
 		if bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
@@ -753,31 +754,42 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 	}
 
 	// Get the wrapped key for the old key; a tampered one is never
-	// bypassed. If there is none, take the one for f's current (new) key,
-	// which an entry shared again after the rotation has; or else one for
+	// bypassed. Only the holder of the old key may countersign for it (f
+	// has it in its archive after a rotation), and only for a holder, if
+	// there is none, take another wrap f can open: for f's current (new)
+	// key, which an entry shared again after the rotation has; for
 	// another key in f's archive, which an entry countersigned after an
-	// earlier rotation, but never shared again, still has. All give the
-	// same data key, and the old signature below is checked over it.
-	w, ok := findWrap(pd.wrap, factotum.KeyHash(oldKey))
-	if !ok {
+	// earlier rotation, but never shared again, still has; or for all
+	// users. All give the same data key, and the old signature below is
+	// checked over it. The error kinds are as before: NotExist with no
+	// usable wrap, CannotDecrypt for a factotum without the old key.
+	oldHash := factotum.KeyHash(oldKey)
+	_, notHolder := f.PublicKeyFromHash(oldHash)
+	w, ok := findWrap(pd.wrap, oldHash)
+	if !ok && notHolder == nil {
 		w, ok = findWrap(pd.wrap, factotum.KeyHash(f.PublicKey()))
-	}
-	if _, err := f.PublicKeyFromHash(factotum.KeyHash(oldKey)); !ok && err == nil {
-		// Only for a factotum that holds the old key: otherwise there is
-		// nothing this factotum may countersign, and no wrap for it.
-		w, ok = findArchivedWrap(f, pd.wrap)
+		if !ok {
+			w, ok = findArchivedWrap(f, pd.wrap)
+		}
+		if !ok {
+			w, ok = findWrap(pd.wrap, factotum.AllUsersKeyHash)
+		}
 	}
 	if !ok {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)
 	}
-	// Only the holder of the old key may countersign for it: f must have
-	// it, in its archive after a rotation.
-	if _, err := f.PublicKeyFromHash(factotum.KeyHash(oldKey)); err != nil {
+	if notHolder != nil {
 		return errors.E(op, errors.CannotDecrypt, d.Name, "factotum does not hold the old key")
 	}
-	dkey, err := aesUnwrap(ee.packing, f, w)
-	if err != nil {
-		return errors.E(op, errors.CannotDecrypt, d.Name, err)
+	dkey := w.dkey
+	if !bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
+		dkey, err = aesUnwrap(ee.packing, f, w)
+		if err != nil {
+			return errors.E(op, errors.CannotDecrypt, d.Name, err)
+		}
+	}
+	if len(dkey) != aesKeyLen {
+		return errors.E(op, d.Name, errKeyLength)
 	}
 
 	// Verify existing signature with oldKey.

@@ -1576,15 +1576,22 @@ func TestOwnerAfterRotation(t *testing.T) {
 	type state struct {
 		name    string
 		prepare func(t *testing.T, cfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
+		// noHolder is the error kind of a countersign by a factotum
+		// without the old key: CannotDecrypt if the entry has a wrap
+		// for the old key, NotExist if not.
+		noHolder errors.Kind
 	}
 	states := []state{
-		{"as written", func(*testing.T, upspin.Config, upspin.Config, upspin.Packer, *upspin.DirEntry) {}},
+		{"as written", func(*testing.T, upspin.Config, upspin.Config, upspin.Packer, *upspin.DirEntry) {}, errors.CannotDecrypt},
 		{"re-shared with the new key", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
 			shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
-		}},
+		}, errors.NotExist},
 		{"readable by all users", func(t *testing.T, cfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
 			shareBlob(t, cfg, packer, []upspin.PublicKey{cfg.Factotum().PublicKey(), upspin.AllUsersKey}, &d.Packdata)
-		}},
+		}, errors.CannotDecrypt},
+		{"readable by all users only", func(t *testing.T, cfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+			shareBlob(t, cfg, packer, []upspin.PublicKey{upspin.AllUsersKey}, &d.Packdata)
+		}, errors.NotExist},
 	}
 	for _, r := range rotations {
 		for _, st := range states {
@@ -1613,8 +1620,8 @@ func TestOwnerAfterRotation(t *testing.T) {
 
 					// Without the old key, no countersign: here the new
 					// key with nothing archived.
-					if err := packer.Countersign(oldKey, newFactotum(t, r.newKeys), d); !errors.Is(errors.CannotDecrypt, err) {
-						t.Errorf("Countersign by a factotum without the old key: got %v, want CannotDecrypt", err)
+					if err := packer.Countersign(oldKey, newFactotum(t, r.newKeys), d); !errors.Is(st.noHolder, err) {
+						t.Errorf("Countersign by a factotum without the old key: got %v, want %v", err, st.noHolder)
 					}
 
 					err = packer.Countersign(oldKey, rotated, d)
@@ -1757,6 +1764,11 @@ func TestCountersignChain(t *testing.T) {
 	cfg2 := config.SetFactotum(cfg, f2)
 	_, err := packer.Unpack(cfg2, d)
 	wantVerifyError(t, err, "before the second countersign")
+	// A factotum that holds the first key, whose wrap the entry has, but
+	// not the second, which signed it, may not countersign for the second.
+	if err := packer.Countersign(f1.PublicKey(), newFactotum(t, "pqjoe2", "joe2"), d); !errors.Is(errors.NotExist, err) {
+		t.Errorf("Countersign without the second key: got %v, want NotExist", err)
+	}
 	if err := packer.Countersign(f1.PublicKey(), f2, d); err != nil {
 		t.Fatalf("second Countersign: %v", err)
 	}
@@ -1769,20 +1781,30 @@ func TestCountersignChain(t *testing.T) {
 // to the wrapped key for the new key when the one for the old key is there
 // but tampered with.
 func TestCountersignTamperedOldWrap(t *testing.T) {
-	const joe upspin.UserName = "joe@upspin.io"
-	name := upspin.PathName(joe + "/tampered")
-	cfg, packer := setup(joe)
-	oldKey := cfg.Factotum().PublicKey()
-	d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
-	packBlob(t, cfg, packer, d, []byte("text"))
-	rotated := newFactotum(t, "joe2", "joe2")
-	// Wrapped for the old key (wrap 0) and the new one (wrap 1).
-	shareBlob(t, cfg, packer, []upspin.PublicKey{oldKey, rotated.PublicKey()}, &d.Packdata)
-	if err := ee.Tamper(&d.Packdata, upspin.EEPack, "dkey", false, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := packer.Countersign(oldKey, rotated, d); err == nil {
-		t.Error("Countersign took the new key's wrap past a tampered one for the old key")
+	for _, u := range []struct {
+		name    upspin.UserName
+		rotated string
+		packing upspin.Packing
+	}{
+		{"joe@upspin.io", "joe2", upspin.EEPack},
+		{pqJoe, "pqjoe2", upspin.EEPQPack},
+	} {
+		t.Run(u.packing.String(), func(t *testing.T) {
+			name := upspin.PathName(u.name + "/tampered")
+			cfg, packer := setupPacking(u.name, u.packing)
+			oldKey := cfg.Factotum().PublicKey()
+			d := &upspin.DirEntry{Name: name, SignedName: name, Writer: u.name}
+			packBlob(t, cfg, packer, d, []byte("text"))
+			rotated := newFactotum(t, u.rotated, u.rotated)
+			// Wrapped for the old key (wrap 0) and the new one (wrap 1).
+			shareBlob(t, cfg, packer, []upspin.PublicKey{oldKey, rotated.PublicKey()}, &d.Packdata)
+			if err := ee.Tamper(&d.Packdata, u.packing, "dkey", false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := packer.Countersign(oldKey, rotated, d); !errors.Is(errors.CannotDecrypt, err) {
+				t.Errorf("Countersign past a tampered wrap for the old key: got %v, want CannotDecrypt", err)
+			}
+		})
 	}
 }
 
