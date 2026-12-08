@@ -488,3 +488,38 @@ func TestArchiveConfusion(t *testing.T) {
 		}
 	}
 }
+
+// TestArchivedPublicKeys checks that ArchivedPublicKeys lists every key of
+// secret2.upspinkey and never the current key.
+func TestArchivedPublicKeys(t *testing.T) {
+	for dir, want := range map[string]int{"ok": 0, "ok-archived": 1, "pq-archived": 2} {
+		f, err := NewFromDir(filepath.Join("testdata", dir))
+		if err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		keys := ArchivedPublicKeys(f)
+		if len(keys) != want {
+			t.Errorf("%s: %d archived keys, want %d", dir, len(keys), want)
+		}
+		for _, k := range keys {
+			if k == f.PublicKey() {
+				t.Errorf("%s: the current key is listed as archived", dir)
+			}
+			if _, err := f.PublicKeyFromHash(KeyHash(k)); err != nil {
+				t.Errorf("%s: archived key not known to the factotum: %v", dir, err)
+			}
+		}
+		// Pop makes the previous key current; the listing follows it.
+		if want > 0 {
+			popped := f.Pop()
+			for _, k := range ArchivedPublicKeys(popped) {
+				if k == popped.PublicKey() {
+					t.Errorf("%s: after Pop, the current key is listed as archived", dir)
+				}
+			}
+		}
+	}
+	if keys := ArchivedPublicKeys(nil); keys != nil {
+		t.Errorf("ArchivedPublicKeys(nil) = %v, want nil", keys)
+	}
+}

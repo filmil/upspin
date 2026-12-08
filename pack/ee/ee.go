@@ -385,7 +385,7 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		// Check sig2 in case writerPubKey is rotating.
 		if !ecdsa.Verify(writerPubKey, vhash, pd.sig.R, pd.sig.S) &&
 			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) &&
-			!signedByMyArchivedKey(f, me, writer, w, vhash, pd) {
+			!signedByMyArchivedKey(f, me, writer, vhash, pd) {
 			return nil, errors.E(op, d.Name, writer, errVerify)
 		}
 		blockCipher, err := aes.NewCipher(dkey)
@@ -424,37 +424,42 @@ func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
 }
 
 // signedByMyArchivedKey reports whether an entry that the reader wrote
-// itself, and that is wrapped for one of the reader's archived keys (w),
-// was signed with that same archived key.
+// itself was signed with one of the reader's archived keys
+// (secret2.upspinkey).
 //
 // Unpack checks the writer's signature against the writer's current key,
 // which for the reader's own entries is the factotum's current key. After
 // a rotation, entries written before it, such as a server's own directory
-// blocks, are still signed with the key they were wrapped for, until they
-// are rewritten or countersigned. Binding the signature to the wrapped
-// key covers entries from any number of rotations back.
+// blocks, are still signed with an earlier key until they are countersigned
+// ("upspin rotate"), whatever they are wrapped for: an earlier key, the
+// new key after "upspin share -fix", or all users. Every archived key is
+// tried, so entries from any number of rotations back verify.
 //
 // Trust: an archived key stays trusted for the owner's own entries while
-// it is in secret2.upspinkey. Anyone who holds that key can forge such
-// entries for the owner. After a rotation forced by a compromise, re-share
-// or countersign the old entries ("upspin share -fix", "upspin rotate")
-// and then remove the compromised key from secret2.upspinkey. Other
-// readers never trust an archived key: they verify with the key server's
-// current key and need a countersign.
-func signedByMyArchivedKey(f upspin.Factotum, me, writer upspin.UserName, w wrappedKey, vhash []byte, pd packdata) bool {
-	if me != writer || bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) || bytes.Equal(factotum.KeyHash(f.PublicKey()), w.keyHash) {
+// it is in secret2.upspinkey, and anyone who holds that key can forge such
+// entries for the owner. After a rotation forced by a compromise:
+// countersign the old entries ("upspin rotate") and re-share them
+// ("upspin share -fix"), both, before removing the compromised key, or they
+// become unreadable; and rewrite any file whose contents must stay secret,
+// because re-sharing keeps the file's data key, which the compromised key
+// can still unwrap from copies of the old entry. Other readers never trust
+// an archived key: they verify with the key server's current key and need
+// a countersign.
+func signedByMyArchivedKey(f upspin.Factotum, me, writer upspin.UserName, vhash []byte, pd packdata) bool {
+	if me != writer {
 		return false
 	}
-	archived, err := f.PublicKeyFromHash(w.keyHash)
-	if err != nil {
-		return false
+	for _, archived := range factotum.ArchivedPublicKeys(f) {
+		key, err := factotum.ParsePublicKey(archived)
+		if err != nil {
+			continue
+		}
+		if ecdsa.Verify(key, vhash, pd.sig.R, pd.sig.S) ||
+			ecdsa.Verify(key, vhash, pd.sig2.R, pd.sig2.S) {
+			return true
+		}
 	}
-	key, err := factotum.ParsePublicKey(archived)
-	if err != nil {
-		return false
-	}
-	return ecdsa.Verify(key, vhash, pd.sig.R, pd.sig.S) ||
-		ecdsa.Verify(key, vhash, pd.sig2.R, pd.sig2.S)
+	return false
 }
 
 type blockUnpacker struct {
