@@ -762,7 +762,9 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 	if !ok {
 		w, ok = findWrap(pd.wrap, factotum.KeyHash(f.PublicKey()))
 	}
-	if !ok {
+	if _, err := f.PublicKeyFromHash(factotum.KeyHash(oldKey)); !ok && err == nil {
+		// Only for a factotum that holds the old key: otherwise there is
+		// nothing this factotum may countersign, and no wrap for it.
 		w, ok = findArchivedWrap(f, pd.wrap)
 	}
 	if !ok {
