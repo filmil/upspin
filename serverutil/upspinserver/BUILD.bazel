@@ -13,6 +13,7 @@ go_library(
         "//factotum",
         "//flags",
         "//log",
+        "//pack",
         "//pack/ee",
         "//pack/eeintegrity",
         "//pack/plain",

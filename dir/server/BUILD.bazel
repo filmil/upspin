@@ -4,6 +4,7 @@ go_library(
     name = "server",
     srcs = [
         "access.go",
+        "repack.go",
         "server.go",
         "snapshot.go",
         "userlock.go",
@@ -36,6 +37,7 @@ go_test(
     srcs = [
         "all_test.go",
         "bench_test.go",
+        "repack_test.go",
         "snapshot_test.go",
     ],
     data = ["//key/testdata"],

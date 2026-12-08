@@ -26,6 +26,7 @@ import (
 	"upspin.io/factotum"
 	"upspin.io/flags"
 	"upspin.io/log"
+	"upspin.io/pack"
 	"upspin.io/rpc/dirserver"
 	"upspin.io/rpc/storeserver"
 	"upspin.io/serverutil/metrics"
@@ -48,7 +49,10 @@ import (
 var (
 	cfgPath   = flag.String("serverconfig", defaultCfgPath(), "server configuration `directory`")
 	enableWeb = flag.Bool("web", false, "enable Upspin web interface")
-	readyCh   = make(chan struct{})
+	// See issue 155: a rotation of the server's key.
+	repackDirTrees = flag.Bool("repack_dir_trees", false, "serve only the store, and rewrite every directory tree with the server's current key, reading it with the previous key from secret2.upspinkey; run once after a rotation of the server's key, then restart without it")
+	dirPacking     = flag.String("dir_packing", "ee", "`packing` of directory blocks: ee, or eepq, which needs -eepq and post-quantum keys for the server and every tree's owner")
+	readyCh        = make(chan struct{})
 )
 
 func defaultCfgPath() string {
@@ -74,7 +78,7 @@ func Main() (ready chan struct{}) {
 		http.Handle("/", &setupHandler{})
 	} else if err != nil {
 		log.Fatal(err)
-	} else if *enableWeb {
+	} else if *enableWeb && perm != nil {
 		http.Handle("/", web.New(cfg, perm))
 	}
 
@@ -122,7 +126,22 @@ func initServer(mode initMode) (*subcmd.ServerConfig, upspin.Config, *perm.Perm,
 	}
 
 	storeCfg := config.SetPacking(cfg, upspin.EEIntegrityPack)
-	dirCfg := config.SetPacking(cfg, upspin.EEPack)
+	var dirPack upspin.Packing
+	switch *dirPacking {
+	case "ee":
+		dirPack = upspin.EEPack
+	case "eepq":
+		if !pack.Enabled(upspin.EEPQPack) {
+			return nil, nil, nil, errors.Str("-dir_packing=eepq needs the -eepq flag")
+		}
+		if _, err := factotum.KEMOf(f.PublicKey()); err != nil {
+			return nil, nil, nil, errors.Errorf("-dir_packing=eepq needs a post-quantum server key: %v", err)
+		}
+		dirPack = upspin.EEPQPack
+	default:
+		return nil, nil, nil, errors.Errorf("-dir_packing=%q: want ee or eepq", *dirPacking)
+	}
+	dirCfg := config.SetPacking(cfg, dirPack)
 
 	// Set up StoreServer.
 	var storeServerConfig []string
@@ -146,6 +165,14 @@ func initServer(mode initMode) (*subcmd.ServerConfig, upspin.Config, *perm.Perm,
 		return nil, nil, nil, err
 	}
 	dirServerConfig := append([]string{"logDir=" + logDir}, storeServerConfig...)
+
+	if *repackDirTrees {
+		if err := startRepack(serverConfig, f, storeCfg, dirCfg, store, dirServerConfig); err != nil {
+			return nil, nil, nil, err
+		}
+		return serverConfig, cfg, nil, nil
+	}
+
 	dir, err := dirServer.New(dirCfg, dirServerConfig...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -177,6 +204,84 @@ func initServer(mode initMode) (*subcmd.ServerConfig, upspin.Config, *perm.Perm,
 		}()
 	}
 	return serverConfig, cfg, perm, nil
+}
+
+// startRepack serves only the store, to the server user alone, and once the
+// listener is up rewrites every directory tree with dirCfg, reading it with
+// the server's previous key (issue 155). The directory server is not
+// served meanwhile. The server keeps serving the store afterwards, so that
+// it is not restarted in a loop; the operator restarts it without
+// -repack_dir_trees.
+func startRepack(serverConfig *subcmd.ServerConfig, f upspin.Factotum, storeCfg, dirCfg upspin.Config, store upspin.StoreServer, dirServerConfig []string) error {
+	prev := f.Pop()
+	if prev.PublicKey() == f.PublicKey() {
+		return errors.Str("-repack_dir_trees: no previous key: put the old key pair in secret2.upspinkey (upspin keygen -rotate does)")
+	}
+	readCfg := config.SetFactotum(dirCfg, prev)
+
+	guarded := &serverOnlyStore{StoreServer: store, server: serverConfig.User}
+	http.Handle("/api/Store/", storeserver.New(storeCfg, guarded, serverConfig.Addr))
+	flags.NetAddr = string(serverConfig.Addr)
+	log.Printf("-repack_dir_trees: serving only the store, to %s; the directory server is off", serverConfig.User)
+
+	go func() {
+		<-readyCh
+		log.Printf("-repack_dir_trees: rewriting every directory tree with packing %s", dirCfg.Packing())
+		done, err := dirServer.RepackTrees(readCfg, dirCfg, dirServerConfig...)
+		total := 0
+		for _, n := range done {
+			total += n
+		}
+		if err != nil {
+			log.Error.Printf("-repack_dir_trees: FAILED after %d trees (%d directories): %v", len(done), total, err)
+			return
+		}
+		log.Printf("-repack_dir_trees: DONE: %d trees, %d directories rewritten. Restart without -repack_dir_trees.", len(done), total)
+	}()
+	return nil
+}
+
+// serverOnlyStore lets only the server user use the store, while
+// -repack_dir_trees runs and the Writers file cannot be read.
+type serverOnlyStore struct {
+	upspin.StoreServer
+	server, user upspin.UserName
+}
+
+func (s *serverOnlyStore) Dial(cfg upspin.Config, e upspin.Endpoint) (upspin.Service, error) {
+	svc, err := s.StoreServer.Dial(cfg, e)
+	if err != nil {
+		return nil, err
+	}
+	return &serverOnlyStore{StoreServer: svc.(upspin.StoreServer), server: s.server, user: cfg.UserName()}, nil
+}
+
+func (s *serverOnlyStore) check(op errors.Op) error {
+	if s.user != s.server {
+		return errors.E(op, s.user, errors.Permission, "only the server user, while -repack_dir_trees runs")
+	}
+	return nil
+}
+
+func (s *serverOnlyStore) Get(ref upspin.Reference) ([]byte, *upspin.Refdata, []upspin.Location, error) {
+	if err := s.check("upspinserver.serverOnlyStore.Get"); err != nil {
+		return nil, nil, nil, err
+	}
+	return s.StoreServer.Get(ref)
+}
+
+func (s *serverOnlyStore) Put(data []byte) (*upspin.Refdata, error) {
+	if err := s.check("upspinserver.serverOnlyStore.Put"); err != nil {
+		return nil, err
+	}
+	return s.StoreServer.Put(data)
+}
+
+func (s *serverOnlyStore) Delete(ref upspin.Reference) error {
+	if err := s.check("upspinserver.serverOnlyStore.Delete"); err != nil {
+		return err
+	}
+	return s.StoreServer.Delete(ref)
 }
 
 // fmtStoreConfig formats a ServerConfig.StoreConfig value as a string,
