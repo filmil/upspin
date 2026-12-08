@@ -17,6 +17,7 @@ go_library(
         "//cache",
         "//client/clientutil",
         "//cloud/storage",
+        "//config",
         "//dir/server/serverlog",
         "//dir/server/tree",
         "//errors",

@@ -50,7 +50,7 @@ var (
 	cfgPath   = flag.String("serverconfig", defaultCfgPath(), "server configuration `directory`")
 	enableWeb = flag.Bool("web", false, "enable Upspin web interface")
 	// See issue 155: a rotation of the server's key.
-	repackDirTrees = flag.Bool("repack_dir_trees", false, "serve only the store, and rewrite every directory tree with the server's current key, reading it with the previous key from secret2.upspinkey; run once after a rotation of the server's key, then restart without it")
+	repackDirTrees = flag.Bool("repack_dir_trees", false, "serve only the store, and rewrite every directory tree with the server's current key and -dir_packing, reading it with the previous key from secret2.upspinkey (or the current one, if none); the key server must have the current key. Run once after a rotation of the server's key, then restart without it. Old blocks stay in the store")
 	dirPacking     = flag.String("dir_packing", "ee", "`packing` of directory blocks: ee, or eepq, which needs -eepq and post-quantum keys for the server and every tree's owner")
 	readyCh        = make(chan struct{})
 )
@@ -208,17 +208,15 @@ func initServer(mode initMode) (*subcmd.ServerConfig, upspin.Config, *perm.Perm,
 
 // startRepack serves only the store, to the server user alone, and once the
 // listener is up rewrites every directory tree with dirCfg, reading it with
-// the server's previous key (issue 155). The directory server is not
-// served meanwhile. The server keeps serving the store afterwards, so that
-// it is not restarted in a loop; the operator restarts it without
-// -repack_dir_trees.
+// the server's previous key, if any (issue 155). The directory server is
+// not served meanwhile. The key server must already have the current key:
+// requests to the store authenticate with it. The server keeps serving the
+// store afterwards, so that it is not restarted in a loop; the operator
+// restarts it without -repack_dir_trees.
 func startRepack(serverConfig *subcmd.ServerConfig, f upspin.Factotum, storeCfg, dirCfg upspin.Config, store upspin.StoreServer, dirServerConfig []string) error {
-	prev := f.Pop()
-	if prev.PublicKey() == f.PublicKey() {
-		return errors.Str("-repack_dir_trees: no previous key: put the old key pair in secret2.upspinkey (upspin keygen -rotate does)")
+	if f.Pop().PublicKey() == f.PublicKey() {
+		log.Printf("-repack_dir_trees: no previous key in secret2.upspinkey; reading with the current key, to change the packing only")
 	}
-	readCfg := config.SetFactotum(dirCfg, prev)
-
 	guarded := &serverOnlyStore{StoreServer: store, server: serverConfig.User}
 	http.Handle("/api/Store/", storeserver.New(storeCfg, guarded, serverConfig.Addr))
 	flags.NetAddr = string(serverConfig.Addr)
@@ -227,16 +225,25 @@ func startRepack(serverConfig *subcmd.ServerConfig, f upspin.Factotum, storeCfg,
 	go func() {
 		<-readyCh
 		log.Printf("-repack_dir_trees: rewriting every directory tree with packing %s", dirCfg.Packing())
-		done, err := dirServer.RepackTrees(readCfg, dirCfg, dirServerConfig...)
-		total := 0
-		for _, n := range done {
-			total += n
-		}
-		if err != nil {
-			log.Error.Printf("-repack_dir_trees: FAILED after %d trees (%d directories): %v", len(done), total, err)
+		res, err := dirServer.RepackTrees(dirCfg, dirServerConfig...)
+		if res == nil {
+			log.Error.Printf("-repack_dir_trees: FAILED: %v", err)
 			return
 		}
-		log.Printf("-repack_dir_trees: DONE: %d trees, %d directories rewritten. Restart without -repack_dir_trees.", len(done), total)
+		dirs := 0
+		for _, n := range res.Rewritten {
+			dirs += n
+		}
+		summary := fmt.Sprintf("%d trees rewritten (%d directories), %d skipped, %d failed",
+			len(res.Rewritten), dirs, len(res.Skipped), len(res.Failed))
+		if err != nil {
+			for name, err := range res.Failed {
+				log.Error.Printf("-repack_dir_trees: %s: %v", name, err)
+			}
+			log.Error.Printf("-repack_dir_trees: FAILED: %s. Fix the cause and run again: done trees are skipped.", summary)
+			return
+		}
+		log.Printf("-repack_dir_trees: DONE: %s. Restart without -repack_dir_trees.", summary)
 	}()
 	return nil
 }
