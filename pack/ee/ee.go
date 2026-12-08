@@ -383,9 +383,12 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 		// Verify that this was signed with the writer's old or new public key.
 		vhash := f.DirEntryHash(d.SignedName, d.Link, d.Attr, d.Packing, d.Time, dkey, pd.blockSum)
 		// Check sig2 in case writerPubKey is rotating.
+		// An archived key is never trusted for signatures, not even for
+		// the reader's own entries: after a rotation, entries signed with
+		// an earlier key verify only once countersigned (upspin
+		// countersign), which puts a signature by the new key in sig2.
 		if !ecdsa.Verify(writerPubKey, vhash, pd.sig.R, pd.sig.S) &&
-			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) &&
-			!signedByMyArchivedKey(f, me, writer, vhash, pd) {
+			!ecdsa.Verify(writerPubKey, vhash, pd.sig2.R, pd.sig2.S) {
 			return nil, errors.E(op, d.Name, writer, errVerify)
 		}
 		blockCipher, err := aes.NewCipher(dkey)
@@ -408,6 +411,8 @@ func (ee ee) Unpack(cfg upspin.Config, d *upspin.DirEntry) (upspin.BlockUnpacker
 // before. Failing that, a key wrapped for one of f's archived keys
 // (secret2.upspinkey) is used, so that data written before a key rotation
 // stays readable until it is shared again with the new key (issue 140).
+// This affects only decryption: who can unwrap a key the reader already
+// holds. The signature check is unchanged.
 func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
 	rhash := factotum.KeyHash(f.PublicKey())
 	for i, w := range wraps {
@@ -421,45 +426,6 @@ func chooseWrap(f upspin.Factotum, wraps []wrappedKey) int {
 		}
 	}
 	return -1
-}
-
-// signedByMyArchivedKey reports whether an entry that the reader wrote
-// itself was signed with one of the reader's archived keys
-// (secret2.upspinkey).
-//
-// Unpack checks the writer's signature against the writer's current key,
-// which for the reader's own entries is the factotum's current key. After
-// a rotation, entries written before it, such as a server's own directory
-// blocks, are still signed with an earlier key until they are countersigned
-// ("upspin rotate"), whatever they are wrapped for: an earlier key, the
-// new key after "upspin share -fix", or all users. Every archived key is
-// tried, so entries from any number of rotations back verify.
-//
-// Trust: an archived key stays trusted for the owner's own entries while
-// it is in secret2.upspinkey, and anyone who holds that key can forge such
-// entries for the owner. After a rotation forced by a compromise:
-// countersign the old entries ("upspin rotate") and re-share them
-// ("upspin share -fix"), both, before removing the compromised key, or they
-// become unreadable; and rewrite any file whose contents must stay secret,
-// because re-sharing keeps the file's data key, which the compromised key
-// can still unwrap from copies of the old entry. Other readers never trust
-// an archived key: they verify with the key server's current key and need
-// a countersign.
-func signedByMyArchivedKey(f upspin.Factotum, me, writer upspin.UserName, vhash []byte, pd packdata) bool {
-	if me != writer {
-		return false
-	}
-	for _, archived := range factotum.ArchivedPublicKeys(f) {
-		key, err := factotum.ParsePublicKey(archived)
-		if err != nil {
-			continue
-		}
-		if ecdsa.Verify(key, vhash, pd.sig.R, pd.sig.S) ||
-			ecdsa.Verify(key, vhash, pd.sig2.R, pd.sig2.S) {
-			return true
-		}
-	}
-	return false
 }
 
 type blockUnpacker struct {
@@ -758,22 +724,25 @@ func (ee ee) Countersign(oldKey upspin.PublicKey, f upspin.Factotum, d *upspin.D
 		return errors.E(op, d.Name, errors.Invalid, err)
 	}
 
-	// Get wrapped key.
-	rhash := factotum.KeyHash(oldKey)
-	wrapFound := false
-	var w wrappedKey
-	for _, w = range pd.wrap {
-		if bytes.Equal(rhash, w.keyHash) {
-			wrapFound = true
-			break
-		}
-	}
-	if !wrapFound {
+	// Get the data key from any wrapped key f can open: one wrapped for
+	// the old key, which f holds in its archive, or, if the entry was
+	// shared again after the rotation, for the new key or all users. Any
+	// of them gives the same data key, and the old signature below is
+	// checked over it either way.
+	i := chooseWrap(f, pd.wrap)
+	if i < 0 {
 		return errors.E(op, errors.NotExist, d.Name, errNoWrappedKey)
 	}
-	dkey, err := aesUnwrap(ee.packing, f, w)
-	if err != nil {
-		return errors.E(op, errors.CannotDecrypt, d.Name, err)
+	w := pd.wrap[i]
+	dkey := w.dkey
+	if !bytes.Equal(factotum.AllUsersKeyHash, w.keyHash) {
+		dkey, err = aesUnwrap(ee.packing, f, w)
+		if err != nil {
+			return errors.E(op, errors.CannotDecrypt, d.Name, err)
+		}
+	}
+	if len(dkey) != aesKeyLen {
+		return errors.E(op, d.Name, errKeyLength)
 	}
 
 	// Verify existing signature with oldKey.

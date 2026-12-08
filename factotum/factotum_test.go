@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"testing"
 
@@ -489,77 +488,3 @@ func TestArchiveConfusion(t *testing.T) {
 		}
 	}
 }
-
-// TestArchivedPublicKeys checks that ArchivedPublicKeys lists every key of
-// secret2.upspinkey, sorted, and never the current key; that it follows
-// Pop; and that it works through a wrapper that forwards the method.
-func TestArchivedPublicKeys(t *testing.T) {
-	for dir, want := range map[string]int{"ok": 0, "ok-archived": 1, "pq-archived": 2} {
-		f, err := NewFromDir(filepath.Join("testdata", dir))
-		if err != nil {
-			t.Fatalf("%s: %v", dir, err)
-		}
-		keys := ArchivedPublicKeys(f)
-		if len(keys) != want {
-			t.Errorf("%s: %d archived keys, want %d", dir, len(keys), want)
-		}
-		if !sort.SliceIsSorted(keys, func(i, j int) bool { return keys[i] < keys[j] }) {
-			t.Errorf("%s: archived keys not sorted", dir)
-		}
-		for _, k := range keys {
-			if k == f.PublicKey() {
-				t.Errorf("%s: the current key is listed as archived", dir)
-			}
-			if _, err := f.PublicKeyFromHash(KeyHash(k)); err != nil {
-				t.Errorf("%s: archived key not known to the factotum: %v", dir, err)
-			}
-		}
-		if want == 0 {
-			continue
-		}
-		// Pop makes the previous key current, and the old current key
-		// becomes an archived one: as many keys as before, minus the
-		// popped one, plus the old current one.
-		popped := f.Pop()
-		pk := ArchivedPublicKeys(popped)
-		if len(pk) != want {
-			t.Errorf("%s: after Pop, %d archived keys, want %d", dir, len(pk), want)
-		}
-		has := func(keys []upspin.PublicKey, k upspin.PublicKey) bool {
-			for _, x := range keys {
-				if x == k {
-					return true
-				}
-			}
-			return false
-		}
-		if has(pk, popped.PublicKey()) {
-			t.Errorf("%s: after Pop, the current key is listed as archived", dir)
-		}
-		if !has(pk, f.PublicKey()) {
-			t.Errorf("%s: after Pop, the old current key is not listed", dir)
-		}
-		// A wrapper that forwards the method keeps the keys.
-		if got := ArchivedPublicKeys(forwarding{f}); len(got) != want {
-			t.Errorf("%s: through a wrapper, %d archived keys, want %d", dir, len(got), want)
-		}
-		// One that does not forward it has none.
-		if got := ArchivedPublicKeys(plainWrapper{f}); got != nil {
-			t.Errorf("%s: through a plain wrapper, got %d keys, want none", dir, len(got))
-		}
-	}
-	if keys := ArchivedPublicKeys(nil); keys != nil {
-		t.Errorf("ArchivedPublicKeys(nil) = %v, want nil", keys)
-	}
-	if keys := ArchivedPublicKeys((*factotum)(nil)); keys != nil {
-		t.Errorf("ArchivedPublicKeys of a nil *factotum = %v, want nil", keys)
-	}
-}
-
-// plainWrapper wraps a Factotum without forwarding ArchivedPublicKeys.
-type plainWrapper struct{ upspin.Factotum }
-
-// forwarding wraps a Factotum and forwards ArchivedPublicKeys.
-type forwarding struct{ upspin.Factotum }
-
-func (w forwarding) ArchivedPublicKeys() []upspin.PublicKey { return ArchivedPublicKeys(w.Factotum) }
