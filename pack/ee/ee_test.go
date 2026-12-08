@@ -1542,53 +1542,60 @@ func TestUnpackAfterRotation(t *testing.T) {
 }
 
 // TestOwnerAfterRotation covers the owner's own entries after a rotation
-// (joe -> joe2, joe's key archived), when they were not countersigned:
+// (joe -> joe2 and pqjoe -> pqjoe2, the old key archived), when they were not countersigned:
 // re-shared with the new key first, or readable by all users, both still
 // signed with the old key. It also checks that a changed entry is refused,
 // and that removing the old key from the archive ends the trust in it.
 func TestOwnerAfterRotation(t *testing.T) {
-	const joe upspin.UserName = "joe@upspin.io"
 	const text = "the owner's own entry"
-	for _, tc := range []struct {
-		name    string
-		prepare func(t *testing.T, joeCfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
-		reader  func(t *testing.T) upspin.Factotum
-		wantErr bool
-	}{
-		{"re-shared with the new key", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
-			shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
-		}, func(t *testing.T) upspin.Factotum { return newFactotum(t, "joe2", "joe2") }, false},
-		{"readable by all users", func(t *testing.T, joeCfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
-			shareBlob(t, joeCfg, packer, []upspin.PublicKey{joeCfg.Factotum().PublicKey(), upspin.AllUsersKey}, &d.Packdata)
-		}, func(t *testing.T) upspin.Factotum { return newFactotum(t, "joe2", "joe2") }, false},
-		{"changed after signing", func(t *testing.T, _, _ upspin.Config, _ upspin.Packer, d *upspin.DirEntry) {
-			d.Time++
-		}, func(t *testing.T) upspin.Factotum { return newFactotum(t, "joe2", "joe2") }, true},
-		{"old key removed from the archive", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
-			shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
-		}, func(t *testing.T) upspin.Factotum { return newFactotum(t, "joe2") }, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name := upspin.PathName(joe + "/own_entry")
-			joeCfg, packer := setup(joe)
-			d := &upspin.DirEntry{Name: name, SignedName: name, Writer: joe}
-			cipher := packBlob(t, joeCfg, packer, d, []byte(text))
+	type user struct {
+		name    upspin.UserName
+		rotated string // key/testdata dir with the new key, archiving the old
+		packing upspin.Packing
+	}
+	for _, u := range []user{{"joe@upspin.io", "joe2", upspin.EEPack}, {pqJoe, "pqjoe2", upspin.EEPQPack}} {
+		withArchive := func(t *testing.T) upspin.Factotum { return newFactotum(t, u.rotated, u.rotated) }
+		for _, tc := range []struct {
+			name    string
+			prepare func(t *testing.T, cfg, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry)
+			reader  func(t *testing.T) upspin.Factotum
+			wantErr bool
+		}{
+			{"re-shared with the new key", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+				shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
+			}, withArchive, false},
+			{"readable by all users", func(t *testing.T, cfg, _ upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+				shareBlob(t, cfg, packer, []upspin.PublicKey{cfg.Factotum().PublicKey(), upspin.AllUsersKey}, &d.Packdata)
+			}, withArchive, false},
+			{"changed after signing", func(t *testing.T, _, _ upspin.Config, _ upspin.Packer, d *upspin.DirEntry) {
+				d.Time++
+			}, withArchive, true},
+			{"old key removed from the archive", func(t *testing.T, _, rotatedCfg upspin.Config, packer upspin.Packer, d *upspin.DirEntry) {
+				shareBlob(t, rotatedCfg, packer, []upspin.PublicKey{rotatedCfg.Factotum().PublicKey()}, &d.Packdata)
+			}, func(t *testing.T) upspin.Factotum { return newFactotum(t, u.rotated) }, true},
+		} {
+			t.Run(u.packing.String()+"/"+tc.name, func(t *testing.T) {
+				name := upspin.PathName(u.name + "/own_entry")
+				cfg, packer := setupPacking(u.name, u.packing)
+				d := &upspin.DirEntry{Name: name, SignedName: name, Writer: u.name}
+				cipher := packBlob(t, cfg, packer, d, []byte(text))
 
-			rotated := newFactotum(t, "joe2", "joe2")
-			rotatedCfg := config.SetFactotum(joeCfg, rotated)
-			publishKey(t, joe, rotated.PublicKey())
-			tc.prepare(t, joeCfg, rotatedCfg, packer, d)
+				rotated := withArchive(t)
+				rotatedCfg := config.SetFactotum(cfg, rotated)
+				publishKey(t, u.name, rotated.PublicKey())
+				tc.prepare(t, cfg, rotatedCfg, packer, d)
 
-			readerCfg := config.SetFactotum(joeCfg, tc.reader(t))
-			if tc.wantErr {
-				_, err := packer.Unpack(readerCfg, d)
-				wantVerifyError(t, err, tc.name)
-				return
-			}
-			if got := string(unpackBlob(t, readerCfg, packer, d, cipher)); got != text {
-				t.Errorf("got %q, want %q", got, text)
-			}
-		})
+				readerCfg := config.SetFactotum(cfg, tc.reader(t))
+				if tc.wantErr {
+					_, err := packer.Unpack(readerCfg, d)
+					wantVerifyError(t, err, tc.name)
+					return
+				}
+				if got := string(unpackBlob(t, readerCfg, packer, d, cipher)); got != text {
+					t.Errorf("got %q, want %q", got, text)
+				}
+			})
+		}
 	}
 }
 
