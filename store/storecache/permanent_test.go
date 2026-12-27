@@ -206,6 +206,38 @@ func TestPermanentRejectionDoesNotStall(t *testing.T) {
 	}
 }
 
+// TestFlushWaitsForBufferedRequests verifies that flushing immediately after
+// queuing a batch of blocks never returns before those blocks are written back,
+// even when wbq.request and wbq.flushRequest are both ready in scheduler's
+// select (#154).
+func TestFlushWaitsForBufferedRequests(t *testing.T) {
+	setStore(t, 0, 0, false)
+	c, _, cfg, e := newTestCache(t)
+
+	for round := 0; round < 50; round++ {
+		var refs []upspin.Reference
+		var locs []upspin.Location
+		for i := 0; i < 8; i++ {
+			ref, err := c.put(cfg, unique(t, fmt.Sprintf("r%d-b%d", round, i), 16), e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, ref)
+			locs = append(locs, upspin.Location{Reference: ref, Endpoint: e})
+		}
+		if round%2 == 0 {
+			flushAllWithin(t, c, locs, 10*time.Second)
+		} else {
+			flushAllWithin(t, c, []upspin.Location{emptyLocation}, 10*time.Second)
+		}
+		for _, ref := range refs {
+			if !inStore(t, cfg, e, ref) {
+				t.Fatalf("round %d: block %s was not written back before flush returned", round, ref)
+			}
+		}
+	}
+}
+
 // After transient failures, the queue retries until the store accepts the
 // blocks. Before the fix a failed retry scheduled no further one, and the
 // queue stopped for good. A new endpoint gets one request at a time until

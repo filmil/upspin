@@ -205,6 +205,44 @@ func (wbq *writebackQueue) enqueueWritebackFile(relPath string) {
 
 var emptyLocation upspin.Location
 
+// enqueueRequest registers r in the scheduler's maps and endpoint queue.
+func (wbq *writebackQueue) enqueueRequest(r *request) {
+	const op errors.Op = "store/storecache.scheduler"
+	log.Debug.Printf("%s: received %s %s", op, r.Reference, r.Endpoint)
+	// Keep a map of requests so that we can handle flushes
+	// and avoid Duplicates.
+	if wbq.queued[r.Location] != nil {
+		log.Debug.Printf("%s: %s %s already queued", op, r.Reference, r.Endpoint)
+		// Already queued. Unusual but OK.
+		return
+	}
+	wbq.queued[r.Location] = r
+
+	// A new request
+	epq := wbq.byEndpoint[r.Endpoint]
+	if epq == nil {
+		// New endpoints start in unknown state.
+		epq = &endpointQueue{state: unknown}
+		wbq.byEndpoint[r.Endpoint] = epq
+	}
+	epq.queue = append(epq.queue, r)
+	wbq.enqueued++
+	log.Debug.Printf("%s: %s %s queued", op, r.Reference, r.Endpoint)
+}
+
+// drainRequests processes all writeback requests already buffered in
+// wbq.request so a flush sent after requestWriteback always sees them (#154).
+func (wbq *writebackQueue) drainRequests() {
+	for {
+		select {
+		case r := <-wbq.request:
+			wbq.enqueueRequest(r)
+		default:
+			return
+		}
+	}
+}
+
 // scheduler puts requests into the ready queue for the writers to work on.
 func (wbq *writebackQueue) scheduler() {
 	const op errors.Op = "store/storecache.scheduler"
@@ -212,26 +250,7 @@ func (wbq *writebackQueue) scheduler() {
 	for {
 		select {
 		case r := <-wbq.request:
-			log.Debug.Printf("%s: received %s %s", op, r.Reference, r.Endpoint)
-			// Keep a map of requests so that we can handle flushes
-			// and avoid Duplicates.
-			if wbq.queued[r.Location] != nil {
-				log.Debug.Printf("%s: %s %s already queued", op, r.Reference, r.Endpoint)
-				// Already queued. Unusual but OK.
-				break
-			}
-			wbq.queued[r.Location] = r
-
-			// A new request
-			epq := wbq.byEndpoint[r.Endpoint]
-			if epq == nil {
-				// New endpoints start in unknown state.
-				epq = &endpointQueue{state: unknown}
-				wbq.byEndpoint[r.Endpoint] = epq
-			}
-			epq.queue = append(epq.queue, r)
-			wbq.enqueued++
-			log.Debug.Printf("%s: %s %s queued", op, r.Reference, r.Endpoint)
+			wbq.enqueueRequest(r)
 		case r := <-wbq.done:
 			// A request has been completed.
 			epq := wbq.byEndpoint[r.Endpoint]
@@ -309,6 +328,10 @@ func (wbq *writebackQueue) scheduler() {
 				epq.state = unknown
 			}
 		case fr := <-wbq.flushRequest:
+			// Both request and flushRequest are buffered, so select can pick
+			// flushRequest while earlier requests still sit in wbq.request.
+			// Drain them first so flush never reports done prematurely (#154).
+			wbq.drainRequests()
 			if fr.Location == emptyLocation {
 				if wbq.enqueued == 0 {
 					close(fr.flushed)
