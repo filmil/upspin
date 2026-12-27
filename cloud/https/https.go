@@ -340,8 +340,9 @@ func newDefaultTLSConfig(certFile string, certKeyFile string) (*tls.Config, erro
 		PreferServerCipherSuites: true, // Use our choice, not the client's choice
 		// CurvePreferences is left unset, so Go's defaults apply: the
 		// post-quantum hybrid X25519MLKEM768 first (TLS 1.3 only), then
-		// X25519, P-256 and P-384, as on the autocert path. A pinned list
-		// left the hybrid out before, and would miss future defaults.
+		// the classic curves in Go's order (P-384 first since Go 1.26.12),
+		// as on the autocert path. A pinned list left the hybrid out
+		// before, and would miss future defaults.
 		// TLS 1.2 clients still get a classic key exchange.
 		Certificates: []tls.Certificate{cert},
 	}
