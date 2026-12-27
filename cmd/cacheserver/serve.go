@@ -6,11 +6,11 @@ package main
 
 import (
 	"expvar"
-	"flag"
 	"net/http"
 	"os"
 	"path/filepath"
 
+	"upspin.io/cmd/cacheserver/cacheutil"
 	"upspin.io/config"
 	"upspin.io/dir/dircache"
 	"upspin.io/flags"
@@ -31,10 +31,13 @@ import (
 )
 
 var (
-	writethrough = flag.Bool("writethrough", false, "make storage cache writethrough")
+	configFingerprint = expvar.NewString("cacheserver-config-fingerprint")
+	serverPID         = expvar.NewInt("cacheserver-pid")
 )
 
 func serve(cfg upspin.Config, addr string) (<-chan error, error) {
+	configFingerprint.Set(cacheutil.ConfigFingerprint(cfg))
+	serverPID.Set(int64(os.Getpid()))
 	cachedCfg := cfg
 	uncachedCfg := config.SetCacheEndpoint(cfg, upspin.Endpoint{})
 
@@ -47,7 +50,7 @@ func serve(cfg upspin.Config, addr string) (<-chan error, error) {
 	// Link old structure cache files into the new structure.
 	relocate(flags.CacheDir, myCacheDir)
 
-	sc, blockFlusher, err := storecache.New(uncachedCfg, myCacheDir, maxRefBytes, *writethrough)
+	sc, blockFlusher, err := storecache.New(uncachedCfg, myCacheDir, maxRefBytes, *cacheutil.Writethrough)
 	if err != nil {
 		return nil, err
 	}

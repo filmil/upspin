@@ -23,6 +23,7 @@ import (
 	"upspin.io/flags"
 	"upspin.io/log"
 	"upspin.io/rpc/local"
+	"upspin.io/shutdown"
 	"upspin.io/version"
 
 	_ "upspin.io/pack/ee"
@@ -96,11 +97,27 @@ func main() {
 	}
 
 	if *superviseFlag {
-		os.Exit(supervise(cfg, mountpoint, *allowOther, *hangTimeout, argsWithout(os.Args[1:], "supervise")))
+		// Start and own the cacheserver in the supervisor so it survives
+		// child restarts but exits cleanly when upspinfs stops (#143).
+		_, stopCache := cacheutil.StartManaged(cfg)
+		shutdown.Handle(stopCache)
+		code := supervise(cfg, mountpoint, *allowOther, *hangTimeout, argsWithout(os.Args[1:], "supervise"))
+		stopCache()
+		os.Exit(code)
 	}
 
-	// Start the cacheserver if needed.
-	if cacheutil.Start(cfg) {
+	// Start the cacheserver if needed. In direct mode (not a supervised
+	// child), stop the cacheserver we started when upspinfs exits (#143).
+	var stopCache = func() {}
+	var usingCache bool
+	if *fuseFDFlag >= 0 {
+		usingCache = cacheutil.Start(cfg)
+	} else {
+		usingCache, stopCache = cacheutil.StartManaged(cfg)
+		shutdown.Handle(stopCache)
+		defer stopCache()
+	}
+	if usingCache {
 		// Using a cacheserver, adjust cache size for upspinfs down.
 		flags.CacheSize = flags.CacheSize / 10
 	}
