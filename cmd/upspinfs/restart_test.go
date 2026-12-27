@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/binary"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -506,4 +507,53 @@ func TestReusedIDDropsCacheRecord(t *testing.T) {
 	if c, ok := j.live.caches[5]; ok {
 		t.Errorf("ID 5 kept the cache record %+v of its earlier node", c)
 	}
+}
+
+// TestRestartKeepsSyntheticNodes checks that synthetic root entries (.status,
+// .status/daemon, README.md, AGENTS.md) survive a supervised restart without
+// polluting nodeMap or userDirs.
+func TestRestartKeepsSyntheticNodes(t *testing.T) {
+	const oRDONLY = 0
+	jf := tempJournal(t)
+	j, _ := mustOpenJournal(t, jf)
+	first := newUpspinFS(testConfig.cfg, "/mnt/u", t.TempDir(), maxBytes)
+	first.setRuntimeInfo(true, time.Minute, "/sys/fs/fuse/connections/42")
+	first.journal = j
+	kernel, stop := serveFS(t, first, nil)
+	statusID, _ := kernel.lookup(1, statusDirName)
+	daemonID, _ := kernel.lookup(statusID, statusDaemonName)
+	readmeID, _ := kernel.lookup(1, rootReadmeName)
+	agentsID, _ := kernel.lookup(1, rootAgentsName)
+	fh := kernel.open(daemonID, oRDONLY)
+	errno, data := kernel.read(daemonID, fh, 4096)
+	if errno != 0 || !strings.Contains(data, "fuse_control_path=/sys/fs/fuse/connections/42") {
+		t.Fatalf("read .status/daemon before restart: errno=%v data=%q", errno, data)
+	}
+	stop()
+
+	j, st := mustOpenJournal(t, jf)
+	second := newUpspinFS(testConfig.cfg, "/mnt/u", t.TempDir(), maxBytes)
+	second.setRuntimeInfo(true, time.Minute, "/sys/fs/fuse/connections/42")
+	second.journal = j
+	tables := second.restore(st)
+	kernel, stop = serveFS(t, second, &tables)
+	defer stop()
+
+	if errno, _, sz := kernel.getattr(readmeID); errno != 0 || sz == 0 {
+		t.Errorf("getattr(README.md) after restart: errno=%v size=%d", errno, sz)
+	}
+	if errno, _, sz := kernel.getattr(agentsID); errno != 0 || sz == 0 {
+		t.Errorf("getattr(AGENTS.md) after restart: errno=%v size=%d", errno, sz)
+	}
+	if errno, data := kernel.read(daemonID, fh, 4096); errno != 0 || !strings.Contains(data, "daemon=upspinfs") {
+		t.Errorf("read restored .status/daemon handle: errno=%v data=%q", errno, data)
+	}
+	if errno := kernel.release(daemonID, fh); errno != 0 {
+		t.Errorf("release restored .status/daemon handle: %v", errno)
+	}
+	second.Lock()
+	if second.userDirs[statusDirName] || second.userDirs[rootReadmeName] || second.userDirs[rootAgentsName] {
+		t.Errorf("synthetic entries leaked into userDirs: %v", second.userDirs)
+	}
+	second.Unlock()
 }

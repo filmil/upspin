@@ -54,19 +54,25 @@ const (
 // upspinFS represents an instance of the mounted file system.
 type upspinFS struct {
 	sync.Mutex                               // Protects concurrent access to the rest of this struct.
-	mountpoint string                        // Absolute Unix path to mountpoint.
-	config     upspin.Config                 // Upspin config used for all requests.
-	client     upspin.Client                 // A client to use for client methods.
-	root       *node                         // The root of the Upspin file system.
-	uid        int                           // OS user id of this process' owner.
-	gid        int                           // OS group id of this process' owner.
-	lastID     fuse.NodeID                   // The last node ID created and assigned to a file.
-	userDirs   map[string]bool               // Set of known user directories.
-	cache      *cache                        // A cache of files read from or to be written to dir/store.
-	nodeMap    map[upspin.PathName]*node     // All in use nodes.
-	enoentMap  map[upspin.PathName]time.Time // A map of non-existent names.
-	server     *fs.Server                    // The Bazil server interface.
-	watched    *watchedRoots                 // Directory servers being watched.
+	mountpoint      string                   // Absolute Unix path to mountpoint.
+	cacheDir        string                   // Base cache directory for this user.
+	supervised      bool                     // Whether running under -supervise.
+	hangTimeout     time.Duration            // Configured supervisor hang timeout.
+	fuseControlPath string                   // Kernel fusectl control directory, if known.
+	startedAt       time.Time                // When this upspinFS instance started.
+	config          upspin.Config            // Upspin config used for all requests.
+	client          upspin.Client            // A client to use for client methods.
+	root            *node                    // The root of the Upspin file system.
+	uid             int                      // OS user id of this process' owner.
+	gid             int                      // OS group id of this process' owner.
+	lastID          fuse.NodeID              // The last node ID created and assigned to a file.
+	userDirs        map[string]bool          // Set of known user directories.
+	syntheticNodes  map[upspin.PathName]*node // Synthetic root/.status nodes.
+	cache           *cache                   // A cache of files read from or to be written to dir/store.
+	nodeMap         map[upspin.PathName]*node     // All in use nodes.
+	enoentMap       map[upspin.PathName]time.Time // A map of non-existent names.
+	server          *fs.Server                    // The Bazil server interface.
+	watched         *watchedRoots                 // Directory servers being watched.
 
 	// jmu protects journal and the journal fields of every node. Lock
 	// order: the Server table lock, then f's lock, then jmu.
@@ -85,6 +91,8 @@ const (
 	rootNode nodeType = iota // There is only one root.
 	userNode                 // All nodes directly below the root represent user directories.
 	otherNode
+	statusDirNode     // Synthetic .status directory at the mount root.
+	syntheticFileNode // Synthetic read-only file (README.md, AGENTS.md, .status/*).
 )
 
 // node represents a node (directory or file) in the name space tree.  All nodes
@@ -128,9 +136,11 @@ func (n *node) String() string {
 
 // handle represents an open file.
 type handle struct {
-	n     *node          // Associated node.
-	flags fuse.OpenFlags // flags used to  open the file.
-	id    int
+	n                *node          // Associated node.
+	flags            fuse.OpenFlags // flags used to  open the file.
+	id               int
+	syntheticData    []byte        // Snapshot of synthetic file contents for this open.
+	syntheticDirents []fuse.Dirent // Snapshot of synthetic/root directory entries for this open.
 }
 
 func (h *handle) String() string {
@@ -144,15 +154,18 @@ func newUpspinFS(config upspin.Config, mountpoint string, cacheDir string, cache
 		mountpoint = mountpoint + sep
 	}
 	f := &upspinFS{
-		mountpoint: mountpoint,
-		config:     config,
-		client:     client.New(config),
-		uid:        os.Getuid(),
-		gid:        os.Getgid(),
-		userDirs:   make(map[string]bool),
-		nodeMap:    make(map[upspin.PathName]*node),
-		enoentMap:  make(map[upspin.PathName]time.Time),
-		byID:       make(map[fuse.NodeID]*node),
+		mountpoint:     mountpoint,
+		cacheDir:       cacheDir,
+		startedAt:      time.Now(),
+		config:         config,
+		client:         client.New(config),
+		uid:            os.Getuid(),
+		gid:            os.Getgid(),
+		userDirs:       make(map[string]bool),
+		syntheticNodes: make(map[upspin.PathName]*node),
+		nodeMap:        make(map[upspin.PathName]*node),
+		enoentMap:      make(map[upspin.PathName]time.Time),
+		byID:           make(map[fuse.NodeID]*node),
 	}
 	f.cache = newCache(config, cacheDir+"/fscache", cacheSize)
 	f.watched = newWatchedDirs(f)
@@ -257,6 +270,26 @@ func (h *handle) freeNoLock() {
 // Attr implements fs.Node.Attr.
 func (n *node) Attr(addscontext gContext.Context, attr *fuse.Attr) error {
 	const op errors.Op = "Attr"
+	if n.t == statusDirNode || n.t == syntheticFileNode {
+		now := time.Now()
+		n.Lock()
+		a := n.attr
+		uname := n.uname
+		n.Unlock()
+		a.Valid = 0
+		a.Atime = now
+		a.Mtime = now
+		if n.t == syntheticFileNode {
+			data, ok := n.f.syntheticContent(uname)
+			if !ok {
+				return e2e(errors.E(op, errors.NotExist, uname))
+			}
+			a.Size = uint64(len(data))
+			a.Blocks = (a.Size + 511) / 512
+		}
+		*attr = a
+		return nil
+	}
 	n.Lock()
 	defer n.Unlock()
 	log.Debug.Printf("Attr %s %v %s", n, n.attr, n.attr.Mtime)
@@ -274,6 +307,13 @@ func (n *node) Attr(addscontext gContext.Context, attr *fuse.Attr) error {
 func (n *node) Access(context gContext.Context, req *fuse.AccessRequest) error {
 	// Allow all access.
 	const op errors.Op = "Access"
+	if n.t == statusDirNode || n.t == syntheticFileNode {
+		const wOK = 2
+		if req != nil && req.Mask&wOK != 0 {
+			return e2e(errors.E(op, errors.Permission, n.uname))
+		}
+		return nil
+	}
 	n.Lock()
 	defer n.Unlock()
 	if n.deleted {
@@ -290,10 +330,9 @@ func (n *node) Create(context gContext.Context, req *fuse.CreateRequest, resp *f
 	n.Lock()
 	defer n.Unlock()
 	f := n.f
-	if n.t == rootNode {
-		// User directories are directly below the root.  We can't create
-		// them, they are implied.
-		return nil, nil, e2e(errors.E(op, errors.Permission, "can't create in root"))
+	if n.t == rootNode || n.t == statusDirNode || n.t == syntheticFileNode {
+		// User directories and synthetic root/.status entries cannot be created here.
+		return nil, nil, e2e(errors.E(op, errors.Permission, "can't create in read-only directory"))
 	}
 
 	// A new node.
@@ -328,6 +367,9 @@ func (n *node) Mkdir(context gContext.Context, req *fuse.MkdirRequest) (fs.Node,
 	const op errors.Op = "Mkdir"
 	n.Lock()
 	defer n.Unlock()
+	if n.t == statusDirNode || n.t == syntheticFileNode || (n.t == rootNode && isSyntheticRootName(req.Name)) {
+		return nil, e2e(errors.E(op, errors.Permission, req.Name))
+	}
 
 	nn := n.f.allocNode(n, req.Name, unixPermissions|os.ModeDir, 0, time.Now())
 	nn.attr.Uid = req.Header.Uid
@@ -411,17 +453,21 @@ func (n *node) openDir(context gContext.Context, req *fuse.OpenRequest, resp *fu
 	}
 	if n.t == rootNode {
 		// The root is a special case since it is a local fiction.
-		n.f.Lock()
-		var de []*upspin.DirEntry
-		for u := range n.f.userDirs {
-			de = append(de, &upspin.DirEntry{Name: upspin.PathName(u), Attr: upspin.AttrDirectory})
-		}
-		n.f.Unlock()
+		dirents := n.f.rootDirents()
 		n.Lock()
 		defer n.Unlock()
 		h := allocHandle(n)
 		h.flags = req.Flags
-		n.de = de
+		h.syntheticDirents = dirents
+		return h, nil
+	}
+	if n.t == statusDirNode {
+		dirents := n.f.statusDirDirents()
+		n.Lock()
+		defer n.Unlock()
+		h := allocHandle(n)
+		h.flags = req.Flags
+		h.syntheticDirents = dirents
 		return h, nil
 	}
 	dir, err := n.f.dirLookup(n.user)
@@ -469,6 +515,24 @@ func (n *node) openDir(context gContext.Context, req *fuse.OpenRequest, resp *fu
 // openFile opens the file and reads its contents.  If the file is not plain text, we will reuse the cached version of the file.
 func (n *node) openFile(context gContext.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	const op errors.Op = "Open"
+	if n.t == syntheticFileNode {
+		if req.Flags.IsWriteOnly() || req.Flags.IsReadWrite() {
+			return nil, e2e(errors.E(op, errors.Permission, n.uname))
+		}
+		data, ok := n.f.syntheticContent(n.uname)
+		if !ok {
+			return nil, e2e(errors.E(op, errors.NotExist, n.uname))
+		}
+		n.Lock()
+		h := allocHandle(n)
+		h.flags = req.Flags
+		h.syntheticData = data
+		n.Unlock()
+		if resp != nil {
+			resp.Flags |= fuse.OpenDirectIO
+		}
+		return h, nil
+	}
 	n.Lock()
 	defer n.Unlock()
 	n.f.watched.refresh(n)
@@ -555,6 +619,10 @@ func (n *node) Remove(context gContext.Context, req *fuse.RemoveRequest) error {
 	n.Lock()
 	defer n.Unlock()
 
+	if n.t == statusDirNode || n.t == syntheticFileNode || (n.t == rootNode && isSyntheticRootName(req.Name)) {
+		return e2e(errors.E(op, errors.Permission, req.Name))
+	}
+
 	uname := path.Join(n.uname, req.Name)
 
 	// Find the node in question.
@@ -626,6 +694,16 @@ func lstatSize(de *upspin.DirEntry) (uint64, error) {
 // We do not use cached knowledge of 'n's contents.
 func (n *node) Lookup(context gContext.Context, name string) (fs.Node, error) {
 	const op errors.Op = "Lookup"
+	if n.t == rootNode && isSyntheticRootName(name) {
+		return n.f.syntheticNode(upspin.PathName(name)), nil
+	}
+	if n.t == statusDirNode {
+		p := upspin.PathName(statusDirName + "/" + name)
+		if isSyntheticFilePath(p) {
+			return n.f.syntheticNode(p), nil
+		}
+		return nil, e2e(errors.E(op, errors.NotExist, p))
+	}
 	n.Lock()
 	uname := path.Join(n.uname, name)
 	n.Unlock()
@@ -751,6 +829,9 @@ func (f *upspinFS) removeMapping(uname upspin.PathName) {
 
 // Forget implements  fs.Forgetter.Forget.
 func (n *node) Forget() {
+	if n.t == statusDirNode || n.t == syntheticFileNode {
+		return
+	}
 	n.Lock()
 	uname := n.uname
 	n.Unlock()
@@ -762,6 +843,9 @@ func (n *node) Forget() {
 // Files are only truncated by Setattr calls.
 func (n *node) Setattr(context gContext.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	const op errors.Op = "Setattr"
+	if n.t == statusDirNode || n.t == syntheticFileNode {
+		return e2e(errors.E(op, errors.Permission, n.uname))
+	}
 	if req.Valid.Size() {
 		// Truncate.  Lots of cases:
 		// 1) we have it opened. Truncate the cached file and
@@ -837,6 +921,9 @@ func (n *node) Setattr(context gContext.Context, req *fuse.SetattrRequest, resp 
 // Flush implements fs.HandleFlusher.Flush.  Called when a file is closed or synced.
 func (h *handle) Flush(context gContext.Context, req *fuse.FlushRequest) error {
 	const op errors.Op = "Flush"
+	if h.n.t == statusDirNode || h.n.t == syntheticFileNode {
+		return nil
+	}
 
 	// Write back to upspin.
 	h.n.Lock()
@@ -852,6 +939,11 @@ func (h *handle) Flush(context gContext.Context, req *fuse.FlushRequest) error {
 func (h *handle) ReadDirAll(context gContext.Context) ([]fuse.Dirent, error) {
 	h.n.Lock()
 	defer h.n.Unlock()
+	if h.syntheticDirents != nil {
+		out := make([]fuse.Dirent, len(h.syntheticDirents))
+		copy(out, h.syntheticDirents)
+		return out, nil
+	}
 	var fde []fuse.Dirent
 	for _, de := range h.n.de {
 		parsed, _ := path.Parse(de.Name)
@@ -867,6 +959,32 @@ func (h *handle) ReadDirAll(context gContext.Context) ([]fuse.Dirent, error) {
 // Read implements fs.HandleReader.Read.
 func (h *handle) Read(context gContext.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
 	const op errors.Op = "Read"
+	if h.n.t == syntheticFileNode {
+		h.n.Lock()
+		data := h.syntheticData
+		uname := h.n.uname
+		h.n.Unlock()
+		if data == nil {
+			var ok bool
+			data, ok = h.n.f.syntheticContent(uname)
+			if !ok {
+				return e2e(errors.E(op, errors.NotExist, uname))
+			}
+			h.n.Lock()
+			h.syntheticData = data
+			h.n.Unlock()
+		}
+		if req.Offset >= int64(len(data)) {
+			resp.Data = nil
+			return nil
+		}
+		end := req.Offset + int64(req.Size)
+		if end > int64(len(data)) {
+			end = int64(len(data))
+		}
+		resp.Data = append([]byte(nil), data[req.Offset:end]...)
+		return nil
+	}
 	h.n.Lock()
 	defer h.n.Unlock()
 	if err := h.n.ensureCache(h); err != nil {
@@ -890,6 +1008,9 @@ func (h *handle) Read(context gContext.Context, req *fuse.ReadRequest, resp *fus
 // changes to the node.
 func (h *handle) Write(context gContext.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
 	const op errors.Op = "Write"
+	if h.n.t == statusDirNode || h.n.t == syntheticFileNode {
+		return e2e(errors.E(op, errors.Permission, h.n.uname))
+	}
 	h.n.Lock()
 	defer h.n.Unlock()
 	if err := h.n.ensureCache(h); err != nil {
@@ -913,6 +1034,12 @@ func (h *handle) Write(context gContext.Context, req *fuse.WriteRequest, resp *f
 // TODO(p): If we fail writing a file, should we try later asynchronously?
 func (h *handle) Release(context gContext.Context, req *fuse.ReleaseRequest) error {
 	const op errors.Op = "Release"
+	if h.n.t == statusDirNode || h.n.t == syntheticFileNode {
+		h.n.Lock()
+		h.freeNoLock()
+		h.n.Unlock()
+		return nil
+	}
 
 	// Write back to upspin.
 	h.n.Lock()
@@ -941,6 +1068,11 @@ func (n *node) Link(ctx gContext.Context, req *fuse.LinkRequest, old fs.Node) (f
 func (n *node) Rename(ctx gContext.Context, req *fuse.RenameRequest, newDir fs.Node) error {
 	const op errors.Op = "Rename"
 	nn := newDir.(*node)
+	if n.t == statusDirNode || n.t == syntheticFileNode || nn.t == statusDirNode || nn.t == syntheticFileNode ||
+		(n.t == rootNode && isSyntheticRootName(req.OldName)) ||
+		(nn.t == rootNode && isSyntheticRootName(req.NewName)) {
+		return e2e(errors.E(op, errors.Permission, req.OldName))
+	}
 	f := n.f
 
 	// Lock both dirs in fixed order to avoid deadlock. Obey lock ordering.
@@ -1054,6 +1186,9 @@ func convertPath(path string) upspin.PathName {
 // Symlink implements fs.Symlink.
 func (n *node) Symlink(ctx gContext.Context, req *fuse.SymlinkRequest) (fs.Node, error) {
 	const op errors.Op = "Symlink"
+	if n.t == rootNode || n.t == statusDirNode || n.t == syntheticFileNode {
+		return nil, e2e(errors.E(op, errors.Permission, req.NewName))
+	}
 	n.Lock()
 	defer n.Unlock()
 	target := req.Target
@@ -1177,6 +1312,7 @@ func do(cfg upspin.Config, mountpoint string, cacheDir string, cacheSize int64, 
 		fuse.Unmount(mountpoint)
 	})
 
+	f.setRuntimeInfo(false, 0, connectionPath(mountpoint))
 	done := serve(f, c, nil, false)
 	preload(cfg, mountpoint)
 	return done
@@ -1263,6 +1399,7 @@ func doAdopted(cfg upspin.Config, mountpoint, cacheDir string, cacheSize int64, 
 	}
 
 	f := newUpspinFS(cfg, mountpoint, cacheDir, cacheSize)
+	f.setRuntimeInfo(true, *hangTimeout, connectionPath(mountpoint))
 	var tables *fs.State
 	if journalFD >= 0 {
 		j, st, err := openJournal(os.NewFile(uintptr(journalFD), "journal"))

@@ -16,6 +16,7 @@ go_library(
         "memfd_linux_amd64.go",
         "memfd_linux_arm64.go",
         "memfd_linux_other.go",
+        "status.go",
         "supervise_linux.go",
         "supervise_other.go",
         "watch.go",
@@ -443,6 +444,7 @@ go_test(
     srcs = [
         "journal_test.go",
         "restart_test.go",
+        "status_test.go",
         "supervise_test.go",
         "upspinfs_test.go",
     ],

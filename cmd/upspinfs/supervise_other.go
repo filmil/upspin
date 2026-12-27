@@ -17,3 +17,9 @@ func supervise(cfg upspin.Config, mountpoint string, allowOther bool, hangTimeou
 	log.Error.Printf("upspinfs: -supervise is supported on Linux only")
 	return 2
 }
+
+// connectionPath returns "" on non-Linux platforms where /sys/fs/fuse/connections
+// does not exist.
+func connectionPath(_ string) string {
+	return ""
+}

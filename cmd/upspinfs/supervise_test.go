@@ -67,7 +67,11 @@ func TestMountMinor(t *testing.T) {
 }
 
 func TestConnectionIDWithoutMount(t *testing.T) {
-	if _, err := connectionID(t.TempDir()); err == nil {
+	dir := t.TempDir()
+	if _, err := connectionID(dir); err == nil {
 		t.Error("connectionID found a FUSE connection for a plain directory")
+	}
+	if got := connectionPath(dir); got != "" {
+		t.Errorf("connectionPath(%q) = %q, want empty", dir, got)
 	}
 }

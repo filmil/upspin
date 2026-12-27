@@ -277,6 +277,17 @@ func unmount(mountpoint string) {
 // of its mount.
 const fuseConnections = "/sys/fs/fuse/connections"
 
+// connectionPath returns the kernel fusectl control directory path (for
+// example "/sys/fs/fuse/connections/42") for mountpoint, or "" if unavailable.
+// It reads /proc/self/mountinfo and never stats mountpoint directly.
+func connectionPath(mountpoint string) string {
+	id, err := connectionID(mountpoint)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(fuseConnections, id)
+}
+
 // connectionID returns the name of the fusectl directory of the mount at
 // mountpoint. It reads /proc/self/mountinfo: a stat of the mountpoint would
 // be a FUSE request, which no server may be there to answer.
