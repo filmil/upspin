@@ -20,35 +20,40 @@ type dialKey struct {
 }
 
 type dialers map[upspin.Transport]upspin.Dialer
+type endpointDialers map[upspin.Endpoint]upspin.Dialer
 type services map[dialKey]upspin.Service
 
 // The servers struct tracks upspin.Dialers that have been registered for
-// various transports, and upspin.Services that have already been
-// successfully dialed.
+// various transports or specific endpoints, and upspin.Services that have
+// already been successfully dialed.
 type servers struct {
-	kind     string
-	mu       sync.Mutex // Guards the variables below.
-	dialers  dialers
-	services services
+	kind            string
+	mu              sync.Mutex // Guards the variables below.
+	dialers         dialers
+	endpointDialers endpointDialers
+	services        services
 }
 
 var (
 	noCache bool // For testing. When true, the caches are not used.
 
 	keyServers = servers{
-		kind:     "Key",
-		dialers:  make(dialers),
-		services: make(services),
+		kind:            "Key",
+		dialers:         make(dialers),
+		endpointDialers: make(endpointDialers),
+		services:        make(services),
 	}
 	dirServers = servers{
-		kind:     "Directory",
-		dialers:  make(dialers),
-		services: make(services),
+		kind:            "Directory",
+		dialers:         make(dialers),
+		endpointDialers: make(endpointDialers),
+		services:        make(services),
 	}
 	storeServers = servers{
-		kind:     "Store",
-		dialers:  make(dialers),
-		services: make(services),
+		kind:            "Store",
+		dialers:         make(dialers),
+		endpointDialers: make(endpointDialers),
+		services:        make(services),
 	}
 )
 
@@ -68,6 +73,15 @@ func RegisterDirServer(transport upspin.Transport, dir upspin.DirServer) error {
 // There must be no previous registration.
 func RegisterStoreServer(transport upspin.Transport, store upspin.StoreServer) error {
 	return storeServers.register(transport, store)
+}
+
+// RegisterStoreServerForEndpoint registers a StoreServer interface for a
+// specific endpoint, overriding the transport-level registration for that
+// endpoint. This allows a combined server (such as upspinserver) to reach its
+// own store in process while still naming its public remote endpoint in
+// directory entries. There must be no previous registration for the endpoint.
+func RegisterStoreServerForEndpoint(e upspin.Endpoint, store upspin.StoreServer) error {
+	return storeServers.registerEndpoint(e, store)
 }
 
 // KeyServer returns a KeyServer interface bound to the endpoint.
@@ -153,6 +167,21 @@ func (s *servers) register(transport upspin.Transport, key upspin.Dialer) error 
 	return nil
 }
 
+func (s *servers) registerEndpoint(e upspin.Endpoint, dialer upspin.Dialer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.endpointDialers[e]; ok {
+		return errors.E(s.registerOp(), errors.Invalid, errors.Errorf("server already registered for endpoint %v", e))
+	}
+	s.endpointDialers[e] = dialer
+	for k := range s.services {
+		if k.endpoint == e {
+			delete(s.services, k)
+		}
+	}
+	return nil
+}
+
 // reachableService finds a bound and reachable service in the cache or dials a
 // fresh one and saves it in the cache.
 func (s *servers) reachableService(cc upspin.Config, e upspin.Endpoint) (upspin.Service, error) {
@@ -162,7 +191,10 @@ func (s *servers) reachableService(cc upspin.Config, e upspin.Endpoint) (upspin.
 	service, cached := s.services[key]
 	if !cached {
 		var err error
-		dialer, ok := s.dialers[e.Transport]
+		dialer, ok := s.endpointDialers[e]
+		if !ok {
+			dialer, ok = s.dialers[e.Transport]
+		}
 		if !ok {
 			return nil, errors.E(s.serverOp(), errors.Invalid, errors.Errorf("service with transport %q not registered", e.Transport))
 		}

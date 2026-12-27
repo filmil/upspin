@@ -78,6 +78,37 @@ func TestSwitch(t *testing.T) {
 	}
 }
 
+func TestRegisterStoreServerForEndpoint(t *testing.T) {
+	cfg := testfixtures.NewSimpleConfig("server@example.com")
+	ep := upspin.Endpoint{Transport: upspin.Remote, NetAddr: "self.example.com:443"}
+	otherEP := upspin.Endpoint{Transport: upspin.InProcess, NetAddr: "other"}
+
+	localStore := &dummyStoreServer{endpoint: ep}
+	if err := RegisterStoreServerForEndpoint(ep, localStore); err != nil {
+		t.Fatalf("RegisterStoreServerForEndpoint failed: %v", err)
+	}
+	if err := RegisterStoreServerForEndpoint(ep, localStore); err == nil {
+		t.Fatal("duplicate RegisterStoreServerForEndpoint succeeded, want error")
+	}
+
+	got, err := StoreServer(cfg, ep)
+	if err != nil {
+		t.Fatalf("StoreServer(%v) failed: %v", ep, err)
+	}
+	if got.Endpoint() != ep {
+		t.Errorf("StoreServer(%v).Endpoint() = %v, want %v", ep, got.Endpoint(), ep)
+	}
+
+	// Other endpoints still resolve via their transport dialer.
+	other, err := StoreServer(cfg, otherEP)
+	if err != nil {
+		t.Fatalf("StoreServer(%v) failed: %v", otherEP, err)
+	}
+	if other.Endpoint() != otherEP {
+		t.Errorf("StoreServer(%v).Endpoint() = %v, want %v", otherEP, other.Endpoint(), otherEP)
+	}
+}
+
 // Some dummy interfaces.
 type dummyKey struct {
 	testfixtures.DummyKey

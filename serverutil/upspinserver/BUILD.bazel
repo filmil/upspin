@@ -6,6 +6,7 @@ go_library(
     importpath = "upspin.io/serverutil/upspinserver",
     visibility = ["//visibility:public"],
     deps = [
+        "//bind",
         "//client",
         "//config",
         "//dir/server",
@@ -38,6 +39,7 @@ go_test(
     ],
     embed = [":upspinserver"],
     deps = [
+        "//bind",
         "//config",
         "//errors",
         "//upspin",

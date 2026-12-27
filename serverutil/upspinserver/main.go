@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"upspin.io/bind"
 	"upspin.io/client"
 	"upspin.io/config"
 	dirServer "upspin.io/dir/server"
@@ -159,6 +160,13 @@ func initServer(mode initMode) (*subcmd.ServerConfig, upspin.Config, *perm.Perm,
 		return nil, nil, nil, err
 	}
 
+	// Route the server's own store endpoint in process so the directory
+	// server, permission watcher, and repack do not traverse the public
+	// address or any proxy in front of it (#141).
+	if err := bind.RegisterStoreServerForEndpoint(ep, &endpointStore{StoreServer: store, ep: ep}); err != nil {
+		return nil, nil, nil, err
+	}
+
 	// Set up DirServer.
 	logDir := filepath.Join(*cfgPath, "dirserver-logs")
 	if err := os.MkdirAll(logDir, 0700); err != nil {
@@ -246,6 +254,27 @@ func startRepack(serverConfig *subcmd.ServerConfig, f upspin.Factotum, storeCfg,
 		log.Printf("-repack_dir_trees: DONE: %s. Restart without -repack_dir_trees.", summary)
 	}()
 	return nil
+}
+
+// endpointStore wraps an in-process StoreServer so that Endpoint() reports the
+// server's public remote endpoint (which is stored in DirEntry block locations)
+// while Get, Put, and Delete run in process without going through the network
+// or any front-end proxy (#141).
+type endpointStore struct {
+	upspin.StoreServer
+	ep upspin.Endpoint
+}
+
+func (s *endpointStore) Endpoint() upspin.Endpoint {
+	return s.ep
+}
+
+func (s *endpointStore) Dial(cfg upspin.Config, e upspin.Endpoint) (upspin.Service, error) {
+	svc, err := s.StoreServer.Dial(cfg, e)
+	if err != nil {
+		return nil, err
+	}
+	return &endpointStore{StoreServer: svc.(upspin.StoreServer), ep: s.ep}, nil
 }
 
 // serverOnlyStore lets only the server user use the store, while
