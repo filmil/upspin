@@ -70,8 +70,14 @@ func TestKeyExchange(t *testing.T) {
 		client: &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}},
 		want:   tls.X25519MLKEM768,
 	}, {
-		name:   "classic client prefers X25519",
+		// Among the classic curves Go prefers P-384 since 1.26.12, and
+		// X25519 before that.
+		name:   "classic client",
 		client: &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+		want:   tls.CurveP384,
+	}, {
+		name:   "X25519 only",
+		client: &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}},
 		want:   tls.X25519,
 	}, {
 		name:   "P-256 only",
@@ -81,7 +87,7 @@ func TestKeyExchange(t *testing.T) {
 		// The hybrid is TLS 1.3 only.
 		name:    "TLS 1.2",
 		client:  &tls.Config{MaxVersion: tls.VersionTLS12},
-		want:    tls.X25519,
+		want:    tls.CurveP384,
 		version: tls.VersionTLS12,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
