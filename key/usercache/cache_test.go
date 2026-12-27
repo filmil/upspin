@@ -236,6 +236,68 @@ func TestEndpoint(t *testing.T) {
 	}
 }
 
+func TestInvalidateGlobal(t *testing.T) {
+	oldInterval := minRefreshInterval
+	minRefreshInterval = 50 * time.Millisecond
+	t.Cleanup(func() {
+		minRefreshInterval = oldInterval
+		ResetGlobal()
+	})
+	ResetGlobal()
+
+	const name upspin.UserName = "rotate@example.com"
+	keyService.add(string(name))
+	cfg := config.SetUserName(config.New(), "server@example.com")
+	cfg = config.SetKeyEndpoint(cfg, keyService.endpoint)
+	svc, err := Global(keyService).Dial(cfg, keyService.endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := svc.(upspin.KeyServer)
+
+	// Populate the cache with the original key.
+	u1, err := ks.Lookup(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate the key in the backing key server.
+	rotated := *u1
+	rotated.PublicKey = "rotated.key"
+	if err := keyService.Put(&rotated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Still returns cached old key before invalidation.
+	u2, err := ks.Lookup(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.PublicKey != u1.PublicKey {
+		t.Fatalf("got %q before invalidation, want cached %q", u2.PublicKey, u1.PublicKey)
+	}
+
+	// First invalidation evicts the cached entry immediately.
+	if !InvalidateGlobal(name) {
+		t.Fatal("first InvalidateGlobal returned false, want true")
+	}
+	u3, err := ks.Lookup(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u3.PublicKey != "rotated.key" {
+		t.Fatalf("after invalidation got %q, want %q", u3.PublicKey, "rotated.key")
+	}
+
+	// Second invalidation within minRefreshInterval is rate-limited.
+	if InvalidateGlobal(name) {
+		t.Fatal("immediate second InvalidateGlobal returned true, want false (rate-limited)")
+	}
+	time.Sleep(minRefreshInterval + 10*time.Millisecond)
+	if !InvalidateGlobal(name) {
+		t.Fatal("InvalidateGlobal after minRefreshInterval returned false, want true")
+	}
+}
+
 // try looks up a name through the cached and uncached KeyServers and
 // compares the results.
 func try(t *testing.T, uncached, cached upspin.KeyServer, name string) {

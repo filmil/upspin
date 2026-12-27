@@ -20,6 +20,7 @@ import (
 
 	"upspin.io/errors"
 	"upspin.io/factotum"
+	"upspin.io/key/usercache"
 	"upspin.io/log"
 	"upspin.io/upspin"
 	"upspin.io/valid"
@@ -30,6 +31,7 @@ var (
 	errUnauthenticated  = errors.Str("user not authenticated")
 	errExpired          = errors.Str("auth token expired")
 	errMissingSignature = errors.Str("missing or invalid signature")
+	errKeyMismatch      = errors.Str("signature does not match public key")
 
 	authTokenDuration = 20 * time.Hour // Max duration an auth token lasts.
 )
@@ -426,9 +428,24 @@ func (s *serverImpl) handleSessionRequest(w http.ResponseWriter, authRequest []s
 
 	now := time.Now()
 
-	// Validate signature.
+	// Validate signature. If verification fails due to a key mismatch,
+	// refresh the user's cached key once from the key server so a recent
+	// key rotation takes effect immediately instead of waiting out the
+	// usercache TTL (#146).
 	if err := verifyUser(key, authRequest, clientAuthMagic, host, now); err != nil {
-		return nil, errors.E(errors.Permission, user, errors.Errorf("invalid signature: %v", err))
+		if goerrors.Is(err, errKeyMismatch) && s.service.Lookup == nil && usercache.InvalidateGlobal(user) {
+			if freshKey, lerr := s.lookup(user); lerr == nil && freshKey != key {
+				if verr := verifyUser(freshKey, authRequest, clientAuthMagic, host, now); verr == nil {
+					log.Info.Printf("rpc/server: accepted rotated key for %s after refreshing user cache", user)
+					err = nil
+				} else {
+					err = verr
+				}
+			}
+		}
+		if err != nil {
+			return nil, errors.E(errors.Permission, user, errors.Errorf("invalid signature: %v", err))
+		}
 	}
 
 	// Generate an auth token and bind it to a session for the client.
@@ -493,7 +510,7 @@ func verifyUser(key upspin.PublicKey, msg []string, magic, host string, now time
 		}
 		user := msg[0]
 		log.Debug.Printf("rpc/server: signature fails to validate using key %q for %q: %s", shortKey, user, err)
-		return err
+		return fmt.Errorf("%w: %v", errKeyMismatch, err)
 	}
 	return nil
 }

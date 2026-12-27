@@ -21,8 +21,9 @@ import (
 )
 
 type entry struct {
-	expires time.Time // when the information expires.
-	user    *upspin.User
+	expires    time.Time // when the information expires.
+	configUser bool      // true for the dialing user's pre-populated config record.
+	user       *upspin.User
 }
 
 type userCacheServer struct {
@@ -48,8 +49,10 @@ type deferredDial struct {
 var _ upspin.KeyServer = (*userCacheServer)(nil)
 
 type userCache struct {
-	entries  *cache.LRU
-	duration time.Duration
+	entries   *cache.LRU
+	duration  time.Duration
+	refreshMu sync.Mutex
+	refreshes *cache.LRU // upspin.UserName -> time.Time of last forced invalidation
 }
 
 const (
@@ -62,7 +65,15 @@ const (
 	configUserDuration = 3650 * 24 * time.Hour
 )
 
-var globalCache = userCache{entries: cache.NewLRU(256), duration: defaultDuration}
+// minRefreshInterval rate-limits forced cache invalidations per user so that
+// repeated authentication failures cannot flood the key server (#146).
+var minRefreshInterval = 5 * time.Second
+
+var globalCache = userCache{
+	entries:   cache.NewLRU(256),
+	duration:  defaultDuration,
+	refreshes: cache.NewLRU(256),
+}
 
 // Global returns the provided key server wrapped in a global user cache.
 func Global(s upspin.KeyServer) upspin.KeyServer {
@@ -74,7 +85,43 @@ func Global(s upspin.KeyServer) upspin.KeyServer {
 
 // ResetGlobal resets the global cache.
 func ResetGlobal() {
+	globalCache.refreshMu.Lock()
 	globalCache.entries = cache.NewLRU(256)
+	globalCache.refreshes = cache.NewLRU(256)
+	globalCache.refreshMu.Unlock()
+}
+
+// InvalidateGlobal evicts name from the global user cache so the next Lookup
+// fetches a fresh record from the key server, subject to per-user rate
+// limiting (minRefreshInterval). It does not evict a pre-populated config user
+// record or an entry that is not currently cached. It returns true if an entry
+// was evicted.
+func InvalidateGlobal(name upspin.UserName) bool {
+	return globalCache.invalidate(name)
+}
+
+func (uc *userCache) invalidate(name upspin.UserName) bool {
+	uc.refreshMu.Lock()
+	defer uc.refreshMu.Unlock()
+
+	v, ok := uc.entries.Get(name)
+	if !ok {
+		return false
+	}
+	if v.(*entry).configUser {
+		return false
+	}
+	now := time.Now()
+	if uc.refreshes != nil {
+		if prev, ok := uc.refreshes.Get(name); ok {
+			if now.Sub(prev.(time.Time)) < minRefreshInterval {
+				return false
+			}
+		}
+		uc.refreshes.Add(name, now)
+	}
+	uc.entries.Remove(name)
+	return true
 }
 
 // Lookup implements upspin.KeyServer.
@@ -177,7 +224,8 @@ func (c *userCacheServer) cacheConfigUser(cfg upspin.Config) {
 	}
 	name := cfg.UserName()
 	c.cache.entries.Add(name, &entry{
-		expires: time.Now().Add(configUserDuration),
+		expires:    time.Now().Add(configUserDuration),
+		configUser: true,
 		user: &upspin.User{
 			Name: name,
 			Dirs: []upspin.Endpoint{
