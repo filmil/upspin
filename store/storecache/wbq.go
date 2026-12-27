@@ -5,6 +5,8 @@
 package storecache
 
 import (
+	"context"
+	goerrors "errors"
 	"expvar"
 	"fmt"
 	"os"
@@ -597,10 +599,84 @@ func (p *parallelism) add() {
 	p.inFlight++
 }
 
-// isTimeout returns true if this was the result of a server timeout.
+// rpcHTTPStatus matches an HTTP status code where the RPC client reports a
+// response that is not 200 OK: the status first, then ": " (or space/end) and
+// the body. The status starts the error's text, or follows the client's op
+// ("rpc.Invoke: ") or the kind ("I/O error:"), after a space or, in a nested
+// Upspin error, a newline and a tab. As eph4's log showed a proxy's status
+// (#139, #144):
+//
+//	store/remote("upspin.hdlfactory.com:443").Put: I/O error:
+//		rpc.Invoke: 413 Request Entity Too Large: <html>...
+//
+// A status code inside a response body or hex reference does not match.
+var rpcHTTPStatus = regexp.MustCompile(`(?:^|(?:I/O error|rpc\.Invoke(?:Unauthenticated)?):\s+)([1-5][0-9]{2})(?:[ :]|$)`)
+
+// rpcStatusCode returns the HTTP status code at the start of an RPC error
+// message, or ("", false) if the error does not carry one.
+func rpcStatusCode(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	m := rpcHTTPStatus.FindStringSubmatch(err.Error())
+	if len(m) < 2 {
+		return "", false
+	}
+	return m[1], true
+}
+
+// errorKind returns the Upspin error kind of err, or errors.Other if err is
+// not an *errors.Error or has kind Other.
+func errorKind(err error) errors.Kind {
+	e, ok := err.(*errors.Error)
+	if !ok {
+		return errors.Other
+	}
+	if e.Kind != errors.Other {
+		return e.Kind
+	}
+	return errorKind(e.Err)
+}
+
+// hasTimeoutCause reports whether err or any error it wraps is a Go timeout
+// error (net.Error with Timeout() or context.DeadlineExceeded).
+func hasTimeoutCause(err error) bool {
+	for err != nil {
+		if goerrors.Is(err, context.DeadlineExceeded) {
+			return true
+		}
+		if te, ok := err.(interface{ Timeout() bool }); ok && te.Timeout() {
+			return true
+		}
+		if ue, ok := err.(*errors.Error); ok {
+			err = ue.Err
+			continue
+		}
+		err = goerrors.Unwrap(err)
+	}
+	return false
+}
+
+// isTimeout reports whether err was caused by a network or server timeout.
+// It classifies by error kind, wrapped Go timeout errors, and the HTTP status
+// at the start of the RPC error message (408 or 504), rather than matching
+// arbitrary substrings such as "400" anywhere in the error text (#144).
 func isTimeout(err error) bool {
-	estr := err.Error()
-	return strings.Contains(estr, "timeout") || strings.Contains(estr, "400")
+	if err == nil {
+		return false
+	}
+	kind := errorKind(err)
+	if kind != errors.Other && kind != errors.IO && kind != errors.Transient {
+		return false
+	}
+	if code, ok := rpcStatusCode(err); ok {
+		return code == "408" || code == "504"
+	}
+	if hasTimeoutCause(err) {
+		return true
+	}
+	estr := strings.ToLower(err.Error())
+	return strings.Contains(estr, "timeout") || strings.Contains(estr, "deadline exceeded")
 }
 
 // setAside moves a block the store rejected permanently out of the writeback
@@ -626,19 +702,6 @@ func (wbq *writebackQueue) setAside(r *request, relPath, absPath string, reason 
 	return failedPath, nil
 }
 
-// tooLarge matches a 413 status where the RPC client reports a response that
-// is not 200 OK: the status first, then ": " and the body. The status starts
-// the error's text, or follows the client's op ("rpc.Invoke: ") or the kind
-// ("I/O error:"), after a space or, in a nested Upspin error, a newline and a
-// tab. As eph4's log showed the proxy's 413 (#139):
-//
-//	store/remote("upspin.hdlfactory.com:443").Put: I/O error:
-//		rpc.Invoke: 413 Request Entity Too Large: <html>...
-//
-// A 413 inside a body does not count. The reason phrase is not needed: a
-// proxy may send another one, or none.
-var tooLarge = regexp.MustCompile(`(?:^|(?:I/O error|rpc\.Invoke(?:Unauthenticated)?):\s+)413(?:[ :]|$)`)
-
 // isPermanent reports whether a Put that failed with err would fail the same
 // way however often it is retried: the store found the block invalid, or the
 // request was too large for the server or a proxy in front of it (413). Every
@@ -648,5 +711,9 @@ func isPermanent(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(errors.Invalid, err) || tooLarge.MatchString(err.Error())
+	if errors.Is(errors.Invalid, err) {
+		return true
+	}
+	code, ok := rpcStatusCode(err)
+	return ok && code == "413"
 }

@@ -6,6 +6,7 @@ package storecache
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -283,6 +284,50 @@ func TestIsPermanent(t *testing.T) {
 	} {
 		if got := isPermanent(tc.err); got != tc.want {
 			t.Errorf("isPermanent(%q) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+type fakeTimeoutErr struct{}
+
+func (fakeTimeoutErr) Error() string   { return "operation timed out" }
+func (fakeTimeoutErr) Timeout() bool   { return true }
+func (fakeTimeoutErr) Temporary() bool { return true }
+
+func TestIsTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		// Real transport and HTTP timeouts.
+		{errors.E(errors.Op("rpc.Invoke"), errors.IO, errors.Str("dial tcp: i/o timeout")), true},
+		{errors.E(errors.IO, context.DeadlineExceeded), true},
+		{errors.E(errors.IO, fakeTimeoutErr{}), true},
+		{errors.E(errors.Transient, errors.Str("request timeout")), true},
+		{errors.E(errors.IO, errors.Errorf("408 Request Timeout: idle")), true},
+		{errors.E(errors.Op(`store/remote("upspin.hdlfactory.com:443").Put`), errors.IO,
+			errors.E(errors.Op("rpc.Invoke"), errors.IO, errors.Errorf("504 Gateway Timeout: <html>nginx</html>"))), true},
+		{errors.Errorf("504 Gateway Time-out"), true},
+
+		// HTTP 400 and "400" appearing in references or sizes are NOT timeouts (#144).
+		{errors.E(errors.IO, errors.Errorf("400 Bad Request: malformed")), false},
+		{errors.E(errors.Op("rpc.Invoke"), errors.IO, errors.Errorf("400 Bad Request: bad header")), false},
+		{errors.E(errors.IO, errors.Str("ref A400BC12: connection refused")), false},
+		{errors.E(errors.IO, errors.Str("size 400000: connection reset by peer")), false},
+
+		// Other HTTP statuses are not timeouts, even if the body mentions timeout or 408/504.
+		{errors.E(errors.IO, errors.Errorf("502 Bad Gateway: upstream 504 Gateway Timeout")), false},
+		{errors.E(errors.IO, errors.Errorf("503 Service Temporarily Unavailable: proxy timeout")), false},
+		{errors.E(errors.IO, errors.Errorf("413 Request Entity Too Large: body > 400 bytes")), false},
+
+		// Non-IO/non-Transient Upspin error kinds are not timeouts.
+		{errors.E(errors.Invalid, errors.Str("timeout parameter out of range")), false},
+		{errors.E(errors.Permission, errors.Str("408 Request Timeout")), false},
+		{errors.E(errors.NotExist, errors.Str("timeout")), false},
+		{nil, false},
+	} {
+		if got := isTimeout(tc.err); got != tc.want {
+			t.Errorf("isTimeout(%v) = %v, want %v", tc.err, got, tc.want)
 		}
 	}
 }
