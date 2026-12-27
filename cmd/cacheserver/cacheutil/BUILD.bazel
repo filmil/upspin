@@ -5,12 +5,18 @@ go_library(
     srcs = [
         "detach_posix.go",
         "start.go",
+        "stop_other.go",
+        "stop_unix.go",
     ],
     importpath = "upspin.io/cmd/cacheserver/cacheutil",
     visibility = ["//visibility:public"],
     deps = [
         "//bind",
+        "//config",
         "//log",
+        "//pack",
+        "//rpc/local",
+        "//serverutil",
         "//upspin",
     ],
 )
@@ -18,6 +24,14 @@ go_library(
 go_test(
     name = "cacheutil_test",
     srcs = ["start_test.go"],
+    data = ["//key/testdata"],
     embed = [":cacheutil"],
-    deps = ["//flags"],
+    deps = [
+        "//config",
+        "//errors",
+        "//factotum",
+        "//flags",
+        "//test/testutil",
+        "//upspin",
+    ],
 )
