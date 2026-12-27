@@ -168,6 +168,30 @@ tagged manual:
 
 Details: https://github.com/filmil/upspin/issues/106.
 
+## Mount-root status files, README.md, and AGENTS.md in upspinfs
+
+`upspinfs` exposes read-only synthetic entries at the mount root, following
+the same layout as `infra-fuse`:
+
+* `.status/daemon`: key-value status of the daemon (`daemon`, `version`,
+  `pid`, `mode`, `mountpoint`, `fuse_control_path`, `cache_dir`,
+  `started_at`, `uptime`, `hang_timeout`, configured user, endpoints,
+  packing, and node/watcher counts).
+* `.status/users`: tab-separated summary of known and watched user
+  directory trees.
+* `.status/cache`: key-value metrics for the local encrypted file cache
+  and node tables.
+* `README.md`: overview of the mount point layout and known user
+  directories.
+* `AGENTS.md`: instructions for AI coding assistants working inside the
+  mount.
+
+All synthetic entries are generated from memory without triggering network
+requests and reject write, create, rename, and delete operations.
+They are preserved across supervised restarts.
+
+Details: https://github.com/filmil/upspin/issues/159.
+
 ## The Bazel module: filmil_upspin
 
 The Bazel module is named `filmil_upspin`, because this is a spin-off and

@@ -187,6 +187,13 @@ func (f *upspinFS) restore(st journalState) fs.State {
 			out.Nodes = append(out.Nodes, fs.NodeEntry{ID: id, Inode: jn.inode, Generation: jn.gen, Refs: jn.refs})
 			continue
 		}
+		if isSyntheticPath(upspin.PathName(jn.path)) {
+			n := f.restoredNode(id, jn)
+			f.byID[id] = n
+			f.syntheticNodes[n.uname] = n
+			out.Nodes = append(out.Nodes, fs.NodeEntry{ID: id, Inode: jn.inode, Generation: jn.gen, Refs: jn.refs, Node: n})
+			continue
+		}
 		if _, ok := f.nodeMap[upspin.PathName(jn.path)]; ok && jn.mapped {
 			// Only one node can be mapped to a path; the lowest ID keeps it.
 			// The journal never records two, so this means damage.
@@ -340,7 +347,13 @@ func (f *upspinFS) restoredNode(id fuse.NodeID, jn journalNode) *node {
 		jmode:    jn.mode,
 		jmapped:  jn.mapped,
 	}
-	if strings.Contains(jn.path, "/") {
+	if isSyntheticPath(n.uname) {
+		if n.uname == statusDirName {
+			n.t = statusDirNode
+		} else {
+			n.t = syntheticFileNode
+		}
+	} else if strings.Contains(jn.path, "/") {
 		n.t = otherNode
 		n.stale = jn.mapped
 		if p, err := path.Parse(n.uname); err == nil {
