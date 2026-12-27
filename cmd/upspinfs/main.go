@@ -52,9 +52,12 @@ func usage() {
 	flag.PrintDefaults()
 }
 
+// extraFlags lists the non-Server flags from upspin.io/flags accepted by upspinfs.
+var extraFlags = []string{"blocksize", "cachedir", "cachesize", "prudent", "version"}
+
 func main() {
 	flag.Usage = usage
-	flags.Parse(flags.Server, "cachedir", "cachesize", "prudent", "version")
+	flags.Parse(flags.Server, extraFlags...)
 
 	if flags.Version {
 		fmt.Print(version.Version())
