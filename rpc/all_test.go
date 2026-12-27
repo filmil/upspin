@@ -10,16 +10,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	pb "github.com/golang/protobuf/proto"
 
+	"upspin.io/bind"
 	"upspin.io/cache"
 	"upspin.io/cloud/https"
 	"upspin.io/config"
 	"upspin.io/errors"
 	"upspin.io/factotum"
+	keyinprocess "upspin.io/key/inprocess"
+	"upspin.io/key/usercache"
 	"upspin.io/log"
 	testdata "upspin.io/rpc/testdata"
 	"upspin.io/test/testutil"
@@ -371,5 +376,72 @@ func TestDecodeStreamCleanEOF(t *testing.T) {
 	decodeStream(st2, io.NopCloser(bytes.NewReader(trunc.Bytes())), done)
 	if len(st2.errs) != 1 {
 		t.Errorf("truncated message produced %d errors (%v), want 1", len(st2.errs), st2.errs)
+	}
+}
+
+// TestRotatedKeyRefreshesUserCache verifies that when a client authenticates
+// with a newly rotated key while the server still has the old key cached in
+// usercache, the server refreshes the cache and accepts the new key (#146).
+func TestRotatedKeyRefreshesUserCache(t *testing.T) {
+	usercache.ResetGlobal()
+	t.Cleanup(usercache.ResetGlobal)
+
+	ks := keyinprocess.New()
+	// Register an InProcess key server wrapped in usercache.Global (ignore
+	// already-registered if another test registered InProcess).
+	_ = bind.RegisterKeyServer(upspin.InProcess, usercache.Global(ks))
+
+	oldFactotum, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFactotum, err := factotum.NewFromDir(testutil.Repo("key", "testdata", "joe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const rotatingUser upspin.UserName = "rotating@example.com"
+	ep := upspin.Endpoint{Transport: upspin.InProcess}
+	serverCfg := config.SetUserName(config.New(), "server@example.com")
+	serverCfg = config.SetKeyEndpoint(serverCfg, ep)
+
+	// Put the old key into the key server and prime the server's usercache.
+	boundKS, err := bind.KeyServer(serverCfg, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundKS.Put(&upspin.User{Name: rotatingUser, PublicKey: oldFactotum.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := boundKS.Lookup(rotatingUser); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate the user's key directly on the backing key server, leaving the
+	// server's usercache holding the stale old key.
+	if err := ks.Put(&upspin.User{Name: rotatingUser, PublicKey: newFactotum.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewServer(serverCfg, Service{Name: "Test"}).(*serverImpl)
+
+	// Authenticate as rotatingUser signed with the NEW key.
+	clientCfg := config.SetUserName(config.New(), rotatingUser)
+	clientCfg = config.SetFactotum(clientCfg, newFactotum)
+	authMsg, err := signUser(clientCfg, clientAuthMagic, "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "https://example.com:443/api/Test/Op", nil)
+	req.Host = "example.com:443"
+	req.Header.Set(authRequestHeader, strings.Join(authMsg, ","))
+	rec := httptest.NewRecorder()
+
+	sess, err := s.SessionForRequest(rec, req)
+	if err != nil {
+		t.Fatalf("SessionForRequest with rotated key failed: %v", err)
+	}
+	if sess.User() != rotatingUser {
+		t.Fatalf("session user = %q, want %q", sess.User(), rotatingUser)
 	}
 }
