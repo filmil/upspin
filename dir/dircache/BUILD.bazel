@@ -24,9 +24,13 @@ go_library(
 
 go_test(
     name = "dircache_test",
-    srcs = ["log_test.go"],
+    srcs = [
+        "log_test.go",
+        "proxied_test.go",
+    ],
     embed = [":dircache"],
     deps = [
+        "//bind",
         "//config",
         "//errors",
         "//log",

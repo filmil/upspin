@@ -5,7 +5,10 @@
 package rpc
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -315,5 +318,58 @@ func TestAll(t *testing.T) {
 	}
 	if cli.reqCount != srv.iteration {
 		t.Errorf("Expected client to be on iteration %d, was on %d", srv.iteration, cli.reqCount)
+	}
+}
+
+type recordingStream struct {
+	msgs [][]byte
+	errs []error
+	done bool
+}
+
+func (s *recordingStream) Send(b []byte, _ <-chan struct{}) error {
+	s.msgs = append(s.msgs, append([]byte(nil), b...))
+	return nil
+}
+
+func (s *recordingStream) Error(err error) { s.errs = append(s.errs, err) }
+func (s *recordingStream) Close()          { s.done = true }
+
+// TestDecodeStreamCleanEOF checks that a stream closed cleanly between
+// messages (returning io.EOF from io.ReadFull) closes without emitting a
+// spurious I/O error (#142), while a mid-message truncation still reports an
+// error.
+func TestDecodeStreamCleanEOF(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("OK")
+	payload := []byte("hello")
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	buf.Write(hdr[:])
+	buf.Write(payload)
+
+	st := &recordingStream{}
+	done := make(chan struct{})
+	decodeStream(st, io.NopCloser(bytes.NewReader(buf.Bytes())), done)
+	if !st.done {
+		t.Fatal("stream was not closed")
+	}
+	if len(st.errs) != 0 {
+		t.Errorf("clean EOF produced errors: %v", st.errs)
+	}
+	if len(st.msgs) != 1 || string(st.msgs[0]) != "hello" {
+		t.Errorf("got messages %q, want [hello]", st.msgs)
+	}
+
+	// Truncated message payload must still report an I/O error.
+	var trunc bytes.Buffer
+	trunc.WriteString("OK")
+	binary.BigEndian.PutUint32(hdr[:], 10)
+	trunc.Write(hdr[:])
+	trunc.WriteString("short")
+	st2 := &recordingStream{}
+	decodeStream(st2, io.NopCloser(bytes.NewReader(trunc.Bytes())), done)
+	if len(st2.errs) != 1 {
+		t.Errorf("truncated message produced %d errors (%v), want 1", len(st2.errs), st2.errs)
 	}
 }

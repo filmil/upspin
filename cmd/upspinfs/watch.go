@@ -29,6 +29,12 @@ const (
 	refreshInterval      = 30 * time.Second
 )
 
+// errWatchClosed is returned by watch when an established Watch event stream
+// ends cleanly (for example due to an idle proxy timeout or server restart)
+// and should be re-established at info level rather than logged as an I/O
+// error (#142).
+var errWatchClosed = errors.Str("Watch event stream closed")
+
 // watchedRoot contains information about watched user directories.
 type watchedRoot struct {
 	f    *upspinFS
@@ -264,12 +270,14 @@ func (d *watchedRoot) watcher() {
 			log.Debug.Printf("upspinfs.watcher: %s: %s", d.user, err)
 			return
 		}
-		if errors.Is(errors.Invalid, err) {
+		if err == errWatchClosed {
+			log.Info.Printf("upspinfs.watcher: %s: %s; reconnecting", d.user, err)
+		} else if errors.Is(errors.Invalid, err) {
 			// A bad record in the log or a bad sequence number. Reread current state.
 			log.Info.Printf("upspinfs.watcher restarting Watch: %s: %s", d.user, err)
 			d.sequence = upspin.WatchNew
 		} else {
-			log.Info.Printf("upspinfs.watcher: %s: %s", d.user, err)
+			log.Error.Printf("upspinfs.watcher: %s: %s", d.user, err)
 		}
 
 		time.Sleep(d.retryInterval)
@@ -311,7 +319,7 @@ func (d *watchedRoot) watch() error {
 		case e, ok := <-event:
 			if !ok {
 				close(done)
-				return errors.Str("Watch event stream closed")
+				return errWatchClosed
 			}
 			if e.Error != nil {
 				log.Debug.Printf("upspinfs: Watch(%q) error: %s", name, e.Error)
