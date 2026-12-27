@@ -298,8 +298,8 @@ func decodeStream(stream ResponseChan, r io.ReadCloser, done <-chan struct{}) {
 
 	// A stream begins with the bytes "OK".
 	var ok [2]byte
-	if _, err := readFull(r, ok[:], done); err == io.ErrUnexpectedEOF {
-		// Server closed the stream.
+	if _, err := readFull(r, ok[:], done); err == io.EOF || err == io.ErrUnexpectedEOF {
+		// Server or proxy closed the stream cleanly.
 		return
 	} else if err != nil {
 		stream.Error(errors.E(errors.IO, err))
@@ -316,7 +316,7 @@ func decodeStream(stream ResponseChan, r io.ReadCloser, done <-chan struct{}) {
 		// Messages are of the form
 		// [length, 4 byte, big-endian-encoded int32]
 		// [length bytes of encoded protobuf message]
-		if _, err := readFull(r, msgLen[:], done); err == io.ErrUnexpectedEOF {
+		if _, err := readFull(r, msgLen[:], done); err == io.EOF || err == io.ErrUnexpectedEOF {
 			return
 		} else if err != nil {
 			stream.Error(errors.E(errors.IO, err))

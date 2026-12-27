@@ -170,6 +170,12 @@ const (
 	maxRetries = 10
 )
 
+// errWatchClosed is returned by watch when an established Watch event stream
+// ends cleanly (for example due to an idle proxy timeout or server restart)
+// and should be re-established at info level rather than logged as an I/O
+// error (#142).
+var errWatchClosed = errors.Str("Watch event stream closed")
+
 // watcher watches a directory and caches any changes to something already in the LRU.
 func (d *proxiedDir) watcher(ep upspin.Endpoint) {
 	log.Debug.Printf("dircache.Watcher %s %s", d.user, ep)
@@ -197,12 +203,14 @@ func (d *proxiedDir) watcher(ep upspin.Endpoint) {
 			log.Debug.Printf("dir/dircache.watcher: %s: %s", d.user, err)
 			return
 		}
-		if errors.Is(errors.Invalid, err) {
+		if err == errWatchClosed {
+			log.Info.Printf("dir/dircache.watcher: %s: %s; reconnecting", d.user, err)
+		} else if errors.Is(errors.Invalid, err) {
 			// A bad record in the log or a bad sequence number. Reread current state.
 			log.Info.Printf("dir/dircache.watcher restarting from -1: %s: %s", d.user, err)
 			d.sequence = -1
 		} else {
-			log.Info.Printf("dir/dircache.watcher: %s: %s", d.user, err)
+			log.Error.Printf("dir/dircache.watcher: %s: %s", d.user, err)
 		}
 		if d.retries == maxRetries {
 			// We tried often, we tried hard.  Now is the time to let go.
@@ -251,7 +259,7 @@ func (d *proxiedDir) watch(ep upspin.Endpoint) error {
 			return nil
 		case e, ok := <-event:
 			if !ok {
-				return errors.Str("Watch event stream closed")
+				return errWatchClosed
 			}
 			if e.Error != nil {
 				log.Debug.Printf("dir/dircache: Watch(%q) error: %s", name, e.Error)
